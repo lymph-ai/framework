@@ -1,0 +1,257 @@
+namespace lymph.provider.openai_compatible
+
+pub struct HttpResponse {
+    status: u16
+    body: str
+}
+
+pub fn HttpResponse.is_success(response: HttpResponse) -> bool {
+    response.status >= 200 && response.status < 300
+}
+
+priv fn wait_fd(
+    fd: std.os.Fd,
+    interest: std.sys.Interest,
+    timer: std.time.Timer,
+    timeout_ms: u64,
+) -> () needs { std.sys.Poll, std.sys.Clock } fails { lymph.Error } {
+    let elapsed = timer.elapsed_ms()
+    if elapsed >= timeout_ms {
+        fail .Timeout { message: "provider request timed out after ${timeout_ms} ms" }
+    }
+    let remaining_ms = timeout_ms - elapsed
+    let poller = try {
+        std.sys.Poll.open()?
+    } catch {
+        std.sys.IoError { .. } => fail .Transport { message: "failed to wait for provider connection" },
+    }
+    let events: Vec<std.sys.PollEvent> = []
+    let ready = try {
+        std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 1 }, interest)?
+        let count = std.sys.Poll.wait(mut poller, mut events, .Some(remaining_ms * 1_000_000))?
+        count > 0
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Poll.close(mut poller) ?? ()
+            fail .Transport { message: "failed to wait for provider connection" }
+        },
+    }
+    std.sys.Poll.close(mut poller) ?? ()
+    if !ready {
+        fail .Timeout { message: "provider request timed out after ${timeout_ms} ms" }
+    }
+}
+
+priv fn send_all(
+    fd: std.os.Fd,
+    tx: std.bytes.Bytes,
+    timer: std.time.Timer,
+    timeout_ms: u64,
+) -> () needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { lymph.Error } {
+    let sent: u64 = 0
+    while sent < tx.len() {
+        let n = try {
+            std.sys.Net.send_from(fd, tx, sent)?
+        } catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => 0u64,
+            std.sys.IoError { .. } => fail .Transport { message: "failed to send provider request" },
+        }
+        if n == 0 {
+            wait_fd(fd, std.sys.Interest.of(.Writable), timer, timeout_ms)?
+        } else {
+            sent += n
+        }
+    }
+}
+
+priv fn recv_all(
+    fd: std.os.Fd,
+    max_response_bytes: u64,
+    timer: std.time.Timer,
+    timeout_ms: u64,
+) -> std.bytes.Bytes needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { lymph.Error } {
+    let rx = std.bytes.Bytes.new()
+    while true {
+        let room = max_response_bytes - rx.len() + 1
+        let blocked = false
+        let n = try {
+            std.sys.Net.recv_upto(fd, mut rx, room)?
+        } catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => {
+                blocked = true
+                0u64
+            },
+            std.sys.IoError { .. } => fail .Transport { message: "failed to read provider response" },
+        }
+        if blocked {
+            wait_fd(fd, std.sys.Interest.of(.Readable), timer, timeout_ms)?
+        } else if n == 0 {
+            break
+        }
+        if rx.len() > max_response_bytes {
+            fail .ResponseTooLarge {
+                limit: max_response_bytes,
+                actual: rx.len(),
+            }
+        }
+    }
+    rx
+}
+
+priv fn decode_chunked(raw: str) -> str fails { lymph.Error } {
+    let out = ""
+    let at: u64 = 0
+    while true {
+        let rest = raw[at..]
+        let line_end = match std.text.find_sub_in(rest, 0, rest.len(), "\r\n") {
+            .Some(index) => index,
+            .None => fail .Transport { message: "malformed chunked HTTP response" },
+        }
+        let line_full = rest[..line_end]
+        let size_text = match std.text.find_sub_in(line_full, 0, line_full.len(), ";") {
+            .Some(index) => line_full[..index],
+            .None => line_full,
+        }
+        let size = try {
+            std.num.parse_u64_radix(size_text.trim(), 16)?
+        } catch {
+            std.Malformed { .. } => fail .Transport { message: "malformed chunked HTTP response" },
+            std.Overflow {} => fail .Transport { message: "malformed chunked HTTP response" },
+        }
+        at += line_end + 2
+        if size == 0 {
+            break
+        }
+        if size > raw.len() - at {
+            fail .Transport { message: "truncated chunked HTTP response" }
+        }
+        let end = at + size
+        out.push(raw[at..end])
+        at = end
+        if raw.len() - at < 2 || raw[at..at + 2] != "\r\n" {
+            fail .Transport { message: "malformed chunked HTTP response" }
+        }
+        at += 2
+    }
+    out
+}
+
+pub fn parse_http_response(raw: str) -> HttpResponse fails { lymph.Error } {
+    let head_end = match std.text.find_sub_in(raw, 0, raw.len(), "\r\n\r\n") {
+        .Some(index) => index,
+        .None => fail .Transport { message: "malformed HTTP response from provider" },
+    }
+    let head = raw[..head_end].clone()
+    let raw_body = raw[head_end + 4..].clone()
+    let lines = head.split("\r\n")
+    if lines.len() == 0 {
+        fail .Transport { message: "malformed HTTP response from provider" }
+    }
+    let status_parts = lines[0].split(" ")
+    if status_parts.len() < 2 || !status_parts[0].starts_with("HTTP/1.") {
+        fail .Transport { message: "malformed HTTP status line from provider" }
+    }
+    let status_number = try {
+        std.num.parse_u64(status_parts[1])?
+    } catch {
+        std.Malformed { .. } => fail .Transport { message: "malformed HTTP status line from provider" },
+        std.Overflow {} => fail .Transport { message: "malformed HTTP status line from provider" },
+    }
+    if status_number < 100 || status_number > 999 {
+        fail .Transport { message: "invalid HTTP status code from provider" }
+    }
+    let status = status_number.to_u16()
+
+    let chunked = false
+    let length_limit: Option<u64> = .None
+    for line in lines[1..] {
+        let lower = std.text.ascii_lower_str(line)
+        if lower.starts_with("transfer-encoding:") && lower.contains("chunked") {
+            chunked = true
+        } else if lower.starts_with("content-length:") {
+            let value = line[15..].trim()
+            let parsed = try {
+                std.num.parse_u64(value)?
+            } catch {
+                std.Malformed { .. } => fail .Transport { message: "invalid Content-Length from provider" },
+                std.Overflow {} => fail .Transport { message: "invalid Content-Length from provider" },
+            }
+            length_limit = .Some(parsed)
+        }
+    }
+
+    if chunked {
+        let body = decode_chunked(raw_body)?
+        return HttpResponse { status, body }
+    }
+    if length_limit is .Some(expected) {
+        if raw_body.len() < expected {
+            fail .Transport { message: "truncated HTTP response from provider" }
+        }
+        return HttpResponse { status, body: raw_body[..expected].clone() }
+    }
+    HttpResponse { status, body: raw_body }
+}
+
+pub fn post_json(
+    config: Config,
+    path: str,
+    body: str,
+) -> HttpResponse needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { lymph.Error } {
+    validate_config(config)?
+    if path.len() == 0 || !path.starts_with("/") {
+        fail .InvalidRequest { message: "provider request path must start with '/'" }
+    }
+    if path.contains("\r") || path.contains("\n") || path.contains(" ") {
+        fail .InvalidRequest { message: "provider request path contains invalid characters" }
+    }
+    let base = parse_base_url(config.base_url)?
+    let addr = if base.is_ipv6() {
+        std.sys.SocketAddr.localhost_v6(base.port)
+    } else {
+        std.sys.SocketAddr.localhost(base.port)
+    }
+
+    let sec = (config.timeout_ms / 1000).to_i64()
+    let nsec = ((config.timeout_ms % 1000) * 1_000_000).to_i64()
+    let connect_timeout = std.os.Timespec { sec, nsec }
+    let fd = try {
+        std.sys.Net.connect(addr, .Some(connect_timeout))?
+    } catch {
+        std.sys.IoError { kind, .. } => match kind {
+            .TimedOut => fail .Timeout { message: "provider request timed out while connecting" },
+            .WouldBlock => fail .Timeout { message: "provider request timed out while connecting" },
+            _ => fail .Transport { message: "failed to connect to provider endpoint" },
+        },
+    }
+    defer std.sys.Net.close_quiet(move fd)
+
+    let _ = try {
+        std.sys.Net.set_nonblocking(fd, true)?
+    } catch {
+        std.sys.IoError { .. } => fail .Transport { message: "failed to configure provider connection" },
+    }
+
+    let host_header = if base.is_ipv6() {
+        "[::1]:${base.port}"
+    } else {
+        "${base.host}:${base.port}"
+    }
+    let request = "POST ${path} HTTP/1.1\r\nHost: ${host_header}\r\nConnection: close\r\nAccept: application/json\r\nContent-Type: application/json\r\nContent-Length: ${body.len}\r\n"
+    if config.api_key is .Some(key) {
+        request.push("Authorization: Bearer ${key}\r\n")
+    }
+    request.push("\r\n")
+    request.push(body)
+
+    let tx = std.bytes.Bytes.from_vec(std.bytes.of_str(request))
+    let timer = std.time.Timer.start()
+    send_all(fd, tx, timer, config.timeout_ms)?
+    let rx = recv_all(fd, config.max_response_bytes, timer, config.timeout_ms)?
+    let raw = try {
+        rx.to_str()?
+    } catch {
+        std.Malformed { .. } => fail .Transport { message: "provider returned non-UTF-8 HTTP response" },
+    }
+    parse_http_response(raw)?
+}

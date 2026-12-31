@@ -1,0 +1,43 @@
+namespace lymph_example_quickstart
+
+// Quick start: one assistant reply through the public core API.
+//
+// This demo uses the scripted fake model so it runs offline with no API
+// key. To talk to a real local OpenAI-compatible endpoint instead, provide
+// `lymph.Model.OpenAICompatible` (see docs/providers.md and
+// docs/quick-start.md); the generate_text call below does not change.
+
+pub fn greet() -> lymph.Response needs { lymph.Model } fails { lymph.Error } {
+    lymph.generate_text(
+        [lymph.Message.user("Say hello to the Lymph quickstart")],
+        lymph.GenerateOptions { max_output_tokens: .Some(64) },
+    )?
+}
+
+pub fn run_demo() -> bool {
+    let fake = lymph.fake_responses([
+        lymph.Response {
+            message: lymph.Message.assistant("Hello from Lymph!", []),
+            stop_reason: .Stop,
+            usage: lymph.Usage { prompt_tokens: 9, completion_tokens: 4, total_tokens: 13 },
+        },
+    ])
+    provide { lymph.Model.Fake(move fake) } {
+        let outcome = try greet()
+        match outcome {
+            .Ok(response) => {
+                response.message.content == "Hello from Lymph!"
+                    && response.usage.total_tokens == 13
+            },
+            .Err(_) => false,
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    if run_demo() {
+        0
+    } else {
+        1
+    }
+}

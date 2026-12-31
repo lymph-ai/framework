@@ -1,0 +1,382 @@
+namespace lymph.provider.openai_compatible
+
+priv fn content_length_of(text: str, head_end: u64) -> u64 {
+    let head = text[..head_end].clone()
+    for line in std.text.split(head, "\r\n") {
+        let lower = std.text.ascii_lower_str(line)
+        if lower.starts_with("content-length:") {
+            let raw = line[15..].trim()
+            let parsed = try {
+                std.num.parse_u64(raw)?
+            } catch {
+                std.Malformed { .. } => 0,
+                std.Overflow {} => 0,
+            }
+            return parsed
+        }
+    }
+    0
+}
+
+priv fn read_request(fd: std.os.Fd) -> str needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+    let rx = std.bytes.Bytes.new()
+    let target: Option<u64> = .None
+    while true {
+        let n = std.sys.Net.recv_upto(fd, mut rx, 65536)?
+        if n == 0 {
+            break
+        }
+        let text = rx.to_str()?
+        match target {
+            .None => {
+                match std.text.find_sub_in(text, 0, text.len(), "\r\n\r\n") {
+                    .None => {},
+                    .Some(head_end) => {
+                        let total = head_end + 4 + content_length_of(text, head_end)
+                        if text.len() >= total {
+                            break
+                        }
+                        target = .Some(total)
+                    },
+                }
+            },
+            .Some(total) => {
+                if text.len() >= total {
+                    break
+                }
+            },
+        }
+    }
+    rx.to_str()?
+}
+
+priv fn serve_once(
+    listener: std.os.Fd,
+    response: str,
+    expectation: Option<str>,
+    delay_ms: u64,
+) -> bool needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    let client = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move client)
+    let request = read_request(client)?
+    let matches = match expectation {
+        .None => true,
+        .Some(needle) => request.contains(needle),
+    }
+    if delay_ms > 0 {
+        std.sys.Clock.sleep(std.time.millis(delay_ms.to_i64()))
+    }
+    if !matches {
+        let bad = "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        let _ = try {
+            std.sys.Net.send(client, std.bytes.of_str(bad))?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        return false
+    }
+    let sent = try {
+        std.sys.Net.send(client, std.bytes.of_str(response))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if sent {
+        true
+    } else {
+        matches
+    }
+}
+
+priv fn serve_delay(listener: std.os.Fd, delay_ms: u64) -> bool needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    let client = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move client)
+    let _ = read_request(client)?
+    std.sys.Clock.sleep(std.time.millis(delay_ms.to_i64()))
+    true
+}
+
+priv fn response_body(content: str) -> str {
+    let escaped = content.clone()
+    "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"${escaped}\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":2,\"completion_tokens\":1,\"total_tokens\":3}}"
+}
+
+test "provider performs HTTP exchange and decodes the response" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.Poll.Live, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let config = Config { base_url: "http://127.0.0.1:${port}/v1", model: "test-model" }
+        let payload = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${response_body("pong").len()}\r\nConnection: close\r\n\r\n${response_body("pong")}"
+        scope {
+            let server = fork {
+                try {
+                    serve_once(listener, payload, .Some("\"model\":\"test-model\""), 0)?
+                } catch {
+                    std.sys.IoError { .. } => false,
+                    std.Malformed { .. } => false,
+                }
+            }
+            let exchange_ok = false
+            provide { lymph.Model.OpenAICompatible(move config) } {
+                let outcome = try lymph.generate_text(
+                    [lymph.Message.user("ping")],
+                    lymph.GenerateOptions { max_output_tokens: .Some(16) },
+                )
+                match outcome {
+                    .Ok(response) => {
+                        assert response.message.role == .Assistant
+                        assert response.message.content == "pong"
+                        assert response.stop_reason == .Stop
+                        assert response.usage.total_tokens == 3
+                        exchange_ok = true
+                    },
+                    .Err(_) => {},
+                }
+            }
+            assert exchange_ok
+            assert std.tasks.Task.join_ok(move server)
+        }
+    }
+}
+
+test "provider preserves tool fields in the sent request" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.Poll.Live, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let config = Config { base_url: "http://127.0.0.1:${port}/v1", model: "tool-model" }
+        let payload = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${response_body("tool-ok").len}\r\nConnection: close\r\n\r\n${response_body("tool-ok")}"
+        let request = lymph.Request {
+            messages: [
+                lymph.Message.user("weather?"),
+                lymph.Message.assistant("", [
+                    lymph.ToolCall {
+                        id: "call_1",
+                        name: "weather",
+                        arguments_json: "{\"city\":\"Cairo\"}",
+                    },
+                ]),
+                lymph.Message.tool_result("call_1", "sunny", false),
+            ],
+            tools: [
+                lymph.ToolSpec {
+                    name: "weather",
+                    description: "Get weather",
+                    parameters_json: "{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"}}}",
+                },
+            ],
+        }
+        scope {
+            let server = fork {
+                try {
+                    serve_once(
+                        listener,
+                        payload,
+                        .Some("\"parameters\":{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"}}}"),
+                        0,
+                    )?
+                } catch {
+                    std.sys.IoError { .. } => false,
+                    std.Malformed { .. } => false,
+                }
+            }
+            let tool_ok = false
+            provide { lymph.Model.OpenAICompatible(move config) } {
+                let outcome = try lymph.Model.generate(request)
+                match outcome {
+                    .Ok(response) => {
+                        assert response.message.content == "tool-ok"
+                        tool_ok = true
+                    },
+                    .Err(_) => {},
+                }
+            }
+            assert tool_ok
+            assert std.tasks.Task.join_ok(move server)
+        }
+    }
+}
+
+test "provider reports malformed provider JSON as a provider error" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.Poll.Live, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let config = Config { base_url: "http://127.0.0.1:${port}/v1", model: "test-model" }
+        let payload = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 8\r\nConnection: close\r\n\r\nnot-json"
+        scope {
+            let server = fork {
+                try {
+                    serve_once(listener, payload, .None, 0)?
+                } catch {
+                    std.sys.IoError { .. } => false,
+                    std.Malformed { .. } => false,
+                }
+            }
+            provide { lymph.Model.OpenAICompatible(move config) } {
+                let failed = try lymph.generate_text([lymph.Message.user("hi")], lymph.GenerateOptions {})
+                assert failed.is_err()
+                let err = failed.err() ?? .Transport { message: "unexpected" }
+                match err {
+                    .Provider { status, message } => {
+                        assert status == 200
+                        assert message.contains("invalid JSON")
+                    },
+                    _ => assert false,
+                }
+            }
+            assert std.tasks.Task.join_ok(move server)
+        }
+    }
+}
+
+test "provider surfaces HTTP error statuses" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.Poll.Live, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let config = Config { base_url: "http://127.0.0.1:${port}/v1", model: "test-model" }
+        let payload = "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}"
+        scope {
+            let server = fork {
+                try {
+                    serve_once(listener, payload, .None, 0)?
+                } catch {
+                    std.sys.IoError { .. } => false,
+                    std.Malformed { .. } => false,
+                }
+            }
+            provide { lymph.Model.OpenAICompatible(move config) } {
+                let failed = try lymph.generate_text([lymph.Message.user("hi")], lymph.GenerateOptions {})
+                assert failed.is_err()
+                let err = failed.err() ?? .Transport { message: "unexpected" }
+                match err {
+                    .Provider { status, message } => {
+                        assert status == 503
+                        assert message.contains("503")
+                    },
+                    _ => assert false,
+                }
+            }
+            assert std.tasks.Task.join_ok(move server)
+        }
+    }
+}
+
+test "provider rejects non-loopback base URLs before connecting" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.Poll.Live } {
+        let config = Config { base_url: "http://example.com:8080/v1", model: "test-model" }
+        provide { lymph.Model.OpenAICompatible(move config) } {
+            let failed = try lymph.generate_text([lymph.Message.user("hi")], lymph.GenerateOptions {})
+            assert failed.is_err()
+            let err = failed.err() ?? .Transport { message: "unexpected" }
+            match err {
+                .InvalidRequest { message } => assert message.contains("loopback"),
+                _ => assert false,
+            }
+        }
+    }
+}
+
+test "provider timeout is reported as a typed timeout" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.Poll.Live, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let config = Config {
+            base_url: "http://127.0.0.1:${port}/v1",
+            model: "test-model",
+            timeout_ms: 50,
+        }
+        scope {
+            let server = fork {
+                try {
+                    serve_delay(listener, 200)?
+                } catch {
+                    std.sys.IoError { .. } => false,
+                    std.Malformed { .. } => false,
+                }
+            }
+            provide { lymph.Model.OpenAICompatible(move config) } {
+                let failed = try lymph.generate_text([lymph.Message.user("hi")], lymph.GenerateOptions {})
+                assert failed.is_err()
+                let err = failed.err() ?? .Transport { message: "unexpected" }
+                match err {
+                    .Timeout { .. } => {},
+                    _ => assert false,
+                }
+            }
+            assert std.tasks.Task.join_ok(move server)
+        }
+    }
+}
+
+test "provider rejects responses larger than max_response_bytes" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.Poll.Live, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let config = Config {
+            base_url: "http://127.0.0.1:${port}/v1",
+            model: "test-model",
+            max_response_bytes: 64,
+        }
+        let big = "0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789"
+        let payload = "HTTP/1.1 200 OK\r\nContent-Length: ${big.len()}\r\nConnection: close\r\n\r\n${big}"
+        scope {
+            let server = fork {
+                try {
+                    serve_once(listener, payload, .None, 0)?
+                } catch {
+                    std.sys.IoError { .. } => false,
+                    std.Malformed { .. } => false,
+                }
+            }
+            provide { lymph.Model.OpenAICompatible(move config) } {
+                let failed = try lymph.generate_text([lymph.Message.user("hi")], lymph.GenerateOptions {})
+                assert failed.is_err()
+                let err = failed.err() ?? .Transport { message: "unexpected" }
+                match err {
+                    .ResponseTooLarge { limit, .. } => assert limit == 64,
+                    _ => assert false,
+                }
+            }
+            let _ = std.tasks.Task.join_ok(move server)
+        }
+    }
+}
+
+test "live provider smoke test skips without environment configuration" {
+    provide { std.sys.Env.Snapshot } {
+        let base_opt = std.sys.Env.var_non_empty("LYMPH_LIVE_BASE_URL")
+        let model_opt = std.sys.Env.var_non_empty("LYMPH_LIVE_MODEL")
+        match base_opt {
+            .None => {},
+            .Some(base) => {
+                match model_opt {
+                    .None => {},
+                    .Some(model) => {
+                        let api_key = std.sys.Env.var_non_empty("LYMPH_LIVE_API_KEY")
+                        let config = Config {
+                            base_url: base.clone(),
+                            model: model.clone(),
+                            timeout_ms: 30_000,
+                            api_key: api_key.clone(),
+                        }
+                        provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.Poll.Live } {
+                            provide { lymph.Model.OpenAICompatible(move config) } {
+                                let response = lymph.generate_text(
+                                    [lymph.Message.user("Reply with the single word: ok")],
+                                    lymph.GenerateOptions { max_output_tokens: .Some(16) },
+                                )?
+                                assert response.message.role == .Assistant
+                            }
+                        }
+                    },
+                }
+            },
+        }
+    }
+}

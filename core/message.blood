@@ -1,0 +1,96 @@
+namespace lymph
+
+@derive(Copy, std.Eq, std.Show, std.Json)
+pub enum Role {
+    System,
+    User,
+    Assistant,
+    Tool,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct ToolCall {
+    id: str
+    name: str
+    arguments_json: str
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct ToolResult {
+    tool_call_id: str
+    content: str
+    is_error: bool = false
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct Message {
+    role: Role
+    content: str = ""
+    tool_calls: Vec<ToolCall> = []
+    tool_call_id: Option<str> = .None
+    is_error: bool = false
+}
+
+pub fn Message.system(move content: str) -> Message {
+    Message { role: .System, content }
+}
+
+pub fn Message.user(move content: str) -> Message {
+    Message { role: .User, content }
+}
+
+pub fn Message.assistant(move content: str, move tool_calls: Vec<ToolCall>) -> Message {
+    Message { role: .Assistant, content, tool_calls }
+}
+
+pub fn Message.tool_result(move tool_call_id: str, move content: str, is_error: bool) -> Message {
+    Message { role: .Tool, content, tool_call_id: .Some(tool_call_id), is_error }
+}
+
+pub fn Message.tool_error(move tool_call_id: str, move content: str) -> Message {
+    Message.tool_result(tool_call_id, content, true)
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct Usage {
+    prompt_tokens: u64 = 0
+    completion_tokens: u64 = 0
+    total_tokens: u64 = 0
+}
+
+@derive(Copy, std.Eq, std.Show, std.Json)
+pub enum StopReason {
+    Stop,
+    Length,
+    ToolCalls,
+    Other,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct GenerateOptions {
+    max_output_tokens: Option<u64> = .None
+    temperature: Option<f64> = .None
+}
+
+pub fn GenerateOptions.default() -> GenerateOptions {
+    GenerateOptions {}
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct Request {
+    messages: Vec<Message>
+    tools: Vec<ToolSpec> = []
+    options: GenerateOptions = GenerateOptions {}
+    response_format_json: Option<str> = .None
+}
+
+pub fn Request.new(move messages: Vec<Message>) -> Request {
+    Request { messages }
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct Response {
+    message: Message
+    stop_reason: StopReason = .Stop
+    usage: Usage = Usage {}
+}

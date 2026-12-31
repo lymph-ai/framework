@@ -1,0 +1,211 @@
+namespace lymph.cli
+
+// The `lymph` CLI wraps existing Blood commands; it never reimplements
+// build, package, or test logic. Verified against Blood 0.0.22:
+//   lymph dev [args...]  -> blood run [args...]     (there is no `blood dev`)
+//   lymph test [args...] -> blood test [args...]
+//   lymph add <name>     -> blood pkg add <path>    (relative path spec)
+
+@derive(std.Eq, std.Show, std.Json)
+pub enum CliError {
+    MissingBlood { program: str }
+    UnknownLibrary { name: str }
+    Usage { message: str }
+}
+
+pub fn usage_text() -> str {
+    "usage: lymph <command> [args...]\n  dev [args...]   run the project (blood run)\n  test [args...]  run the project tests (blood test)\n  add <name>      add a built-in Lymph library (blood pkg add)\nbuilt-in libraries: core, provider-openai, tools, mcp"
+}
+
+pub fn blood_program() -> str needs { std.sys.Env } {
+    match try std.os.env("LYMPH_BLOOD_PATH") {
+        .Ok(path) => {
+            if path.is_empty() {
+                "blood"
+            } else {
+                path
+            }
+        },
+        .Err(_) => "blood",
+    }
+}
+
+pub fn lymph_home() -> str needs { std.sys.Env } {
+    match try std.os.env("LYMPH_HOME") {
+        .Ok(path) => {
+            if path.is_empty() {
+                "."
+            } else {
+                path
+            }
+        },
+        .Err(_) => ".",
+    }
+}
+
+pub fn exit_code_after_signal(number: u8) -> u8 {
+    let code = 128u64 + number.to_u64()
+    if code > 255 {
+        255
+    } else {
+        code.to_u8()
+    }
+}
+
+priv fn with_verb(move verb: str, args: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = [verb]
+    for arg in args.view_of() {
+        out.push(arg.clone())
+    }
+    out
+}
+
+pub fn run_blood_with_env(
+    program: str,
+    args: Vec<str>,
+    move env: Option<Vec<str>>,
+) -> Result<u8, CliError> needs { std.sys.Process } {
+    let cmd = std.sys.command(program.clone())
+    for arg in args.view_of() {
+        std.sys.arg(mut cmd, arg.clone())
+    }
+    cmd.stdout = .Inherit
+    cmd.stderr = .Inherit
+    cmd.env = env
+    let outcome = try std.sys.Process.run_status(cmd)
+    match outcome {
+        .Err(_) => .Err(.MissingBlood { program: program.clone() }),
+        .Ok(output) => match output.status {
+            .Code { code } => .Ok(code),
+            .Signal { number } => .Ok(exit_code_after_signal(number)),
+            .Unknown => .Ok(1),
+        },
+    }
+}
+
+pub fn run_blood(program: str, args: Vec<str>) -> Result<u8, CliError> needs { std.sys.Process } {
+    run_blood_with_env(program, args, .None)
+}
+
+pub fn dev_with_env(
+    program: str,
+    args: Vec<str>,
+    move env: Option<Vec<str>>,
+) -> Result<u8, CliError> needs { std.sys.Process } {
+    run_blood_with_env(program, with_verb("run", args), env)
+}
+
+pub fn dev(program: str, args: Vec<str>) -> Result<u8, CliError> needs { std.sys.Process } {
+    dev_with_env(program, args, .None)
+}
+
+pub fn test_with_env(
+    program: str,
+    args: Vec<str>,
+    move env: Option<Vec<str>>,
+) -> Result<u8, CliError> needs { std.sys.Process } {
+    run_blood_with_env(program, with_verb("test", args), env)
+}
+
+pub fn test_command(program: str, args: Vec<str>) -> Result<u8, CliError> needs { std.sys.Process } {
+    test_with_env(program, args, .None)
+}
+
+pub fn catalog_names() -> Vec<str> {
+    ["core", "provider-openai", "tools", "mcp"]
+}
+
+pub fn library_relpath(name: str) -> Result<str, CliError> {
+    match name {
+        "core" => .Ok("core"),
+        "provider-openai" => .Ok("providers/openai_compatible"),
+        "tools" => .Ok("tools"),
+        "mcp" => .Ok("mcp"),
+        _ => .Err(.UnknownLibrary { name: name.clone() }),
+    }
+}
+
+pub fn add_with_env(
+    program: str,
+    name: str,
+    home: str,
+    move env: Option<Vec<str>>,
+) -> Result<u8, CliError> needs { std.sys.Process } {
+    let rel = library_relpath(name)?
+    let spec = if home == "." {
+        "./$rel"
+    } else {
+        "$home/$rel"
+    }
+    run_blood_with_env(program, ["pkg", "add", spec], env)
+}
+
+pub fn add(program: str, name: str, home: str) -> Result<u8, CliError> needs { std.sys.Process } {
+    add_with_env(program, name, home, .None)
+}
+
+pub fn dispatch_with_env(
+    program: str,
+    argv: Vec<str>,
+    home: str,
+    move env: Option<Vec<str>>,
+) -> Result<u8, CliError> needs { std.sys.Process } {
+    match argv.view_of().len() {
+        0 => .Err(.Usage { message: usage_text() }),
+        _ => {
+            let command = argv.view_of()[0].clone()
+            let rest: Vec<str> = []
+            let index: u64 = 1
+            while index < argv.view_of().len() {
+                rest.push(argv.view_of()[index].clone())
+                index += 1
+            }
+            match command {
+                "dev" => dev_with_env(program, rest, env),
+                "test" => test_with_env(program, rest, env),
+                "add" => match rest.view_of().len() {
+                    0 => .Err(.Usage { message: "usage: lymph add <name>" }),
+                    _ => add_with_env(program, rest.view_of()[0].clone(), home, env),
+                },
+                "help" | "--help" | "-h" => .Ok(0),
+                _ => .Err(.Usage { message: "unknown command '$command'\n${usage_text()}" }),
+            }
+        },
+    }
+}
+
+pub fn dispatch(
+    program: str,
+    argv: Vec<str>,
+    home: str,
+) -> Result<u8, CliError> needs { std.sys.Process } {
+    dispatch_with_env(program, argv, home, .None)
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    // std.os.args() excludes the program name in Blood.
+    let args = std.os.args()
+    let argv: Vec<str> = []
+    let index: u64 = 0
+    while index < args.view_of().len() {
+        argv.push(args.view_of()[index].clone())
+        index += 1
+    }
+    let program = blood_program()
+    let home = lymph_home()
+    match dispatch(program.clone(), argv, home) {
+        .Ok(code) => code,
+        .Err(.MissingBlood { program: missing }) => {
+            std.sys.Stdio.eprintln("lymph: could not run '$missing' — is Blood 0.0.22 installed and on PATH? (override with LYMPH_BLOOD_PATH)")
+            127
+        },
+        .Err(.UnknownLibrary { name }) => {
+            std.sys.Stdio.eprintln("lymph: unknown library '$name'; run 'lymph add' with one of: core, provider-openai, tools, mcp")
+            2
+        },
+        .Err(.Usage { message }) => {
+            std.sys.Stdio.eprintln(message)
+            2
+        },
+    }
+}

@@ -1,0 +1,317 @@
+namespace lymph.provider.openai_compatible
+
+priv fn str_value(value: str) -> std.json.Value {
+    std.json.Value.Str { value: value.clone() }
+}
+
+priv fn role_name(role: lymph.Role) -> str {
+    match role {
+        .System => "system",
+        .User => "user",
+        .Assistant => "assistant",
+        .Tool => "tool",
+    }
+}
+
+priv fn wire_message(message: lymph.Message) -> std.json.Value fails { lymph.Error } {
+    let obj = std.json.object()
+    obj.push("role", str_value(role_name(message.role)))
+    match message.role {
+        .Tool => {
+            let call_id = match message.tool_call_id {
+                .Some(value) => value,
+                .None => fail .InvalidRequest {
+                    message: "tool result message is missing tool_call_id",
+                },
+            }
+            obj.push("tool_call_id", str_value(call_id))
+        },
+        .Assistant => {},
+        .System | .User => {},
+    }
+    obj.push("content", str_value(message.content))
+    if message.role == .Assistant && message.tool_calls.len() > 0 {
+        let calls = std.buf.new<std.json.Value>()
+        for call in message.tool_calls {
+            let call_obj = std.json.object()
+            call_obj.push("id", str_value(call.id))
+            call_obj.push("type", str_value("function"))
+            let function_obj = std.json.object()
+            function_obj.push("name", str_value(call.name))
+            function_obj.push("arguments", str_value(call.arguments_json))
+            call_obj.push("function", function_obj.finish())
+            std.buf.push(mut calls, call_obj.finish())
+        }
+        obj.push("tool_calls", std.json.Value.List { items: calls })
+    }
+    obj.finish()
+}
+
+pub fn request_json(config: Config, request: lymph.Request) -> str fails { lymph.Error } {
+    validate_config(config)?
+    let root = std.json.object()
+    root.push("model", str_value(config.model))
+
+    let messages = std.buf.new<std.json.Value>()
+    for message in request.messages {
+        std.buf.push(mut messages, wire_message(message)?)
+    }
+    root.push("messages", std.json.Value.List { items: messages })
+
+    if request.tools.len() > 0 {
+        let tools = std.buf.new<std.json.Value>()
+        for spec in request.tools {
+            let parameters = try {
+                std.json.Value.parse(spec.parameters_json)?
+            } catch {
+                std.json.Bad { .. } => fail .InvalidRequest {
+                    message: "tool '${spec.name}' has invalid parameters_json",
+                },
+            }
+            let tool_obj = std.json.object()
+            tool_obj.push("type", str_value("function"))
+            let function_obj = std.json.object()
+            function_obj.push("name", str_value(spec.name))
+            function_obj.push("description", str_value(spec.description))
+            function_obj.push("parameters", parameters)
+            tool_obj.push("function", function_obj.finish())
+            std.buf.push(mut tools, tool_obj.finish())
+        }
+        root.push("tools", std.json.Value.List { items: tools })
+    }
+
+    if request.options.max_output_tokens is .Some(max_tokens) {
+        root.push("max_tokens", std.json.Value.from_u64(max_tokens))
+    }
+    if request.options.temperature is .Some(temperature) {
+        root.push("temperature", std.json.Value.from_f64(temperature))
+    }
+    match request.response_format_json {
+        .Some(format_json) => {
+            let parsed = try {
+                std.json.Value.parse(format_json.clone())?
+            } catch {
+                std.json.Bad { .. } => fail .InvalidRequest {
+                    message: "response_format_json is not valid JSON",
+                },
+            }
+            root.push("response_format", parsed)
+        },
+        .None => {},
+    }
+    root.finish().encode()
+}
+
+priv fn missing(status: u64, field: str) -> lymph.Error {
+    .Provider {
+        status,
+        message: "provider response is missing $field",
+    }
+}
+
+pub fn parse_response(status: u16, body: str) -> lymph.Response fails { lymph.Error } {
+    if !(status >= 200 && status < 300) {
+        fail .Provider {
+            status: status.to_u64(),
+            message: "provider returned HTTP ${status}",
+        }
+    }
+    let root = try {
+        std.json.Value.parse(body)?
+    } catch {
+        std.json.Bad { .. } => fail .Provider {
+            status: status.to_u64(),
+            message: "provider returned invalid JSON",
+        },
+    }
+    let status_u64 = status.to_u64()
+    let choices = match root.get_view("choices") {
+        .Some(value) => value,
+        .None => fail missing(status_u64, "choices"),
+    }
+    if !choices.is_array() || choices.len() == 0 {
+        fail .Provider {
+            status: status_u64,
+            message: "provider response has no choices",
+        }
+    }
+    let choice = match choices.at_view(0) {
+        .Some(value) => value,
+        .None => fail missing(status_u64, "choices[0]"),
+    }
+    let wire_message = match choice.get_view("message") {
+        .Some(value) => value,
+        .None => fail missing(status_u64, "message"),
+    }
+    if !wire_message.is_object() {
+        fail .Provider {
+            status: status_u64,
+            message: "provider response message must be an object",
+        }
+    }
+
+    let content = match wire_message.get_view("content") {
+        .None => "",
+        .Some(value) => {
+            if value.is_null() {
+                ""
+            } else {
+                match value.as_str() {
+                    .Some(text) => text,
+                    .None => fail .Provider {
+                        status: status_u64,
+                        message: "provider response message content must be a string or null",
+                    },
+                }
+            }
+        },
+    }
+
+    let calls: Vec<lymph.ToolCall> = []
+    match wire_message.get_view("tool_calls") {
+        .None => {},
+        .Some(tool_calls) => {
+            if !tool_calls.is_null() {
+                if !tool_calls.is_array() {
+                    fail .Provider {
+                        status: status_u64,
+                        message: "provider response tool_calls must be an array",
+                    }
+                }
+                for index in 0..tool_calls.len() {
+                    let item = match tool_calls.at_view(index) {
+                        .Some(value) => value,
+                        .None => fail missing(status_u64, "tool_calls item"),
+                    }
+                    if !item.is_object() {
+                        fail .Provider {
+                            status: status_u64,
+                            message: "provider response tool call must be an object",
+                        }
+                    }
+                    let id = match item.get_view("id") {
+                        .Some(value) => match value.as_str() {
+                            .Some(text) => text,
+                            .None => fail .Provider {
+                                status: status_u64,
+                                message: "provider tool call id must be a string",
+                            },
+                        },
+                        .None => fail missing(status_u64, "tool call id"),
+                    }
+                    let function = match item.get_view("function") {
+                        .Some(value) => value,
+                        .None => fail missing(status_u64, "tool call function"),
+                    }
+                    if !function.is_object() {
+                        fail .Provider {
+                            status: status_u64,
+                            message: "provider tool call function must be an object",
+                        }
+                    }
+                    let name = match function.get_view("name") {
+                        .Some(value) => match value.as_str() {
+                            .Some(text) => text,
+                            .None => fail .Provider {
+                                status: status_u64,
+                                message: "provider tool call name must be a string",
+                            },
+                        },
+                        .None => fail missing(status_u64, "tool call name"),
+                    }
+                    let arguments = match function.get_view("arguments") {
+                        .Some(value) => match value.as_str() {
+                            .Some(text) => text,
+                            .None => fail .Provider {
+                                status: status_u64,
+                                message: "provider tool call arguments must be a JSON string",
+                            },
+                        },
+                        .None => fail missing(status_u64, "tool call arguments"),
+                    }
+                    calls.push(lymph.ToolCall {
+                        id: id.clone(),
+                        name: name.clone(),
+                        arguments_json: arguments.clone(),
+                    })
+                }
+            }
+        },
+    }
+
+    let default_stop: lymph.StopReason = if calls.len() > 0 { .ToolCalls } else { .Stop }
+    let stop_reason: lymph.StopReason = match choice.get_view("finish_reason") {
+        .None => default_stop,
+        .Some(value) => {
+            if value.is_null() {
+                default_stop
+            } else {
+                match value.as_str() {
+                    .Some(reason) => match reason {
+                        "stop" => lymph.StopReason.Stop,
+                        "length" => lymph.StopReason.Length,
+                        "tool_calls" => lymph.StopReason.ToolCalls,
+                        "function_call" => lymph.StopReason.ToolCalls,
+                        "content_filter" => lymph.StopReason.Other,
+                        _ => lymph.StopReason.Other,
+                    },
+                    .None => fail .Provider {
+                        status: status_u64,
+                        message: "provider finish_reason must be a string or null",
+                    },
+                }
+            }
+        },
+    }
+
+    let usage = lymph.Usage {}
+    match root.get_view("usage") {
+        .None => {},
+        .Some(usage_val) => {
+            if !usage_val.is_null() {
+                if !usage_val.is_object() {
+                    fail .Provider {
+                        status: status_u64,
+                        message: "provider response usage must be an object",
+                    }
+                }
+                usage.prompt_tokens = match usage_val.get_view("prompt_tokens") {
+                    .None => 0,
+                    .Some(value) => match value.as_u64() {
+                        .Some(number) => number,
+                        .None => fail .Provider {
+                            status: status_u64,
+                            message: "provider usage.prompt_tokens must be an integer",
+                        },
+                    },
+                }
+                usage.completion_tokens = match usage_val.get_view("completion_tokens") {
+                    .None => 0,
+                    .Some(value) => match value.as_u64() {
+                        .Some(number) => number,
+                        .None => fail .Provider {
+                            status: status_u64,
+                            message: "provider usage.completion_tokens must be an integer",
+                        },
+                    },
+                }
+                usage.total_tokens = match usage_val.get_view("total_tokens") {
+                    .None => 0,
+                    .Some(value) => match value.as_u64() {
+                        .Some(number) => number,
+                        .None => fail .Provider {
+                            status: status_u64,
+                            message: "provider usage.total_tokens must be an integer",
+                        },
+                    },
+                }
+            }
+        },
+    }
+
+    lymph.Response {
+        message: lymph.Message.assistant(content.clone(), calls),
+        stop_reason,
+        usage,
+    }
+}

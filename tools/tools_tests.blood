@@ -1,0 +1,102 @@
+namespace lymph.tools
+
+test "default tools provide pure add and read-only word_count" {
+    let tools = default_tools()?
+    provide { lymph.ToolRegistry.Simple(move tools) } {
+        assert lymph.ToolRegistry.specs().len() == 2
+        assert !lymph.ToolRegistry.side_effect("add").requires_approval()
+        assert !lymph.ToolRegistry.side_effect("word_count").requires_approval()
+        assert lymph.ToolRegistry.side_effect("nope") == .Unknown
+        let added = lymph.ToolRegistry.call("add", "{\"a\":20,\"b\":22}")
+        match added {
+            .Ok(text) => assert text == "{\"value\":42}",
+            _ => assert false,
+        }
+        let counted = lymph.ToolRegistry.call("word_count", "{\"text\":\"one two three\"}")
+        match counted {
+            .Ok(text) => assert text == "{\"value\":3}",
+            _ => assert false,
+        }
+        let bad = lymph.ToolRegistry.call("add", "oops")
+        assert bad.is_err()
+    }
+}
+
+test "file tools are confined to the workspace directory" {
+    provide { std.sys.SystemFs } {
+        let base = "/tmp/lymph-tools-test-fixture"
+        let root = "/tmp/lymph-tools-test-fixture/root"
+        let cleanup = try std.sys.Fs.remove_tree(base.clone())
+        assert cleanup.is_ok()
+        std.sys.Fs.make_dir_all("/tmp/lymph-tools-test-fixture/root/sub")?
+        std.sys.Fs.write("/tmp/lymph-tools-test-fixture/outside.txt", b"secret")?
+        std.sys.Fs.write("/tmp/lymph-tools-test-fixture/root/sub/hello.txt", b"hello file")?
+        std.sys.Fs.symlink("../outside.txt", "/tmp/lymph-tools-test-fixture/root/escape_link")?
+
+        let inside = confined_path(root, "sub/hello.txt")
+        match inside {
+            .Ok(_) => {},
+            _ => assert false,
+        }
+        let text = read_text_confined(root, "sub/hello.txt")
+        match text {
+            .Ok(value) => assert value == "hello file",
+            _ => assert false,
+        }
+
+        let absolute = confined_path(root, "/etc/passwd")
+        match absolute {
+            .Err(.InvalidRequest { message }) => assert message.contains("relative"),
+            _ => assert false,
+        }
+        let traversal = confined_path(root, "../outside.txt")
+        match traversal {
+            .Err(.InvalidRequest { message }) => assert message.contains("escapes"),
+            _ => assert false,
+        }
+        let deep_traversal = confined_path(root, "sub/../../outside.txt")
+        match deep_traversal {
+            .Err(.InvalidRequest { message }) => assert message.contains("escapes"),
+            _ => assert false,
+        }
+        let symlink_escape = confined_path(root, "escape_link")
+        match symlink_escape {
+            .Err(.InvalidRequest { message }) => assert message.contains("escapes"),
+            _ => assert false,
+        }
+
+        provide { lymph.ToolRegistry.Files(root.clone()) } {
+            assert lymph.ToolRegistry.side_effect("file_read") == .ReadOnly
+            assert lymph.ToolRegistry.side_effect("file_write") == .Mutating
+            let read = lymph.ToolRegistry.call("file_read", "{\"path\":\"sub/hello.txt\"}")
+            match read {
+                .Ok(value) => assert value == "hello file",
+                _ => assert false,
+            }
+            let wrote = lymph.ToolRegistry.call(
+                "file_write",
+                "{\"path\":\"sub/new.txt\",\"content\":\"written\"}",
+            )
+            match wrote {
+                .Ok(message) => assert message.contains("wrote"),
+                _ => assert false,
+            }
+            let blocked = lymph.ToolRegistry.call(
+                "file_write",
+                "{\"path\":\"../evil.txt\",\"content\":\"x\"}",
+            )
+            match blocked {
+                .Err(.InvalidRequest { message }) => assert message.contains("escapes"),
+                _ => assert false,
+            }
+            let blocked_read = lymph.ToolRegistry.call(
+                "file_read",
+                "{\"path\":\"escape_link\"}",
+            )
+            assert blocked_read.is_err()
+        }
+
+        let gone = try std.sys.Fs.remove_tree(base.clone())
+        assert gone.is_ok()
+    }
+}

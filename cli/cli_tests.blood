@@ -1,0 +1,147 @@
+namespace lymph.cli
+
+priv fn path_exists(path: str) -> bool needs { std.sys.Fs } {
+    match try std.sys.Fs.exists(path) {
+        .Ok(found) => found,
+        .Err(_) => false,
+    }
+}
+
+priv fn fake_blood() -> str needs { std.sys.Fs } {
+    if path_exists("./cli/fake_blood.sh") {
+        "./cli/fake_blood.sh"
+    } else if path_exists("./fake_blood.sh") {
+        "./fake_blood.sh"
+    } else if path_exists("./../cli/fake_blood.sh") {
+        "./../cli/fake_blood.sh"
+    } else if path_exists("./../../cli/fake_blood.sh") {
+        "./../../cli/fake_blood.sh"
+    } else {
+        "./cli/fake_blood.sh"
+    }
+}
+
+priv fn fake_env(move dir: str, exit_code: str) -> Option<Vec<str>> needs { std.sys.Fs } {
+    match try std.sys.Fs.make_dir_all(dir.clone()) {
+        .Ok(_) => .Some([
+            "FAKE_BLOOD_LOG=$dir/args.log",
+            "FAKE_BLOOD_EXIT=$exit_code",
+            "PATH=/usr/bin:/bin",
+        ]),
+        .Err(_) => .None,
+    }
+}
+
+priv fn read_log(move dir: str) -> str needs { std.sys.Fs } {
+    let text = try {
+        std.sys.Fs.read_text("$dir/args.log".clone())?
+    } catch {
+        std.sys.IoError { .. } => "".clone(),
+        std.Malformed { .. } => "".clone(),
+    }
+    text
+}
+
+test "run_blood delegates arguments and propagates exit code" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs } {
+        let env = fake_env("/tmp/lymph-cli-test-delegate", "7")
+        let result = run_blood_with_env(fake_blood(), ["test", "--list"], env)?
+        assert result == 7
+        let log = read_log("/tmp/lymph-cli-test-delegate")
+        assert log.contains("test\n")
+        assert log.contains("--list\n")
+    }
+}
+
+test "dev and test wrap blood run and blood test" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs } {
+        let env = fake_env("/tmp/lymph-cli-test-verbs", "0")
+        let dev_result = dev_with_env(fake_blood(), ["--", "serve"], env.clone())?
+        assert dev_result == 0
+        let log = read_log("/tmp/lymph-cli-test-verbs")
+        assert log.starts_with("run\n")
+        assert log.contains("serve\n")
+        let env2 = fake_env("/tmp/lymph-cli-test-verbs2", "3")
+        let test_result = test_with_env(fake_blood(), ["-k", "core"], env2)?
+        assert test_result == 3
+        let log2 = read_log("/tmp/lymph-cli-test-verbs2")
+        assert log2.starts_with("test\n")
+        assert log2.contains("core\n")
+    }
+}
+
+test "add delegates to blood pkg add for known libraries" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs } {
+        let env = fake_env("/tmp/lymph-cli-test-add", "0")
+        let result = add_with_env(fake_blood(), "provider-openai", ".", env)?
+        assert result == 0
+        let log = read_log("/tmp/lymph-cli-test-add")
+        assert log.contains("pkg\n")
+        assert log.contains("add\n")
+        assert log.contains("./providers/openai_compatible\n")
+    }
+}
+
+test "add rejects unknown libraries without invoking blood" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs } {
+        let env = fake_env("/tmp/lymph-cli-test-unknown", "0")
+        let result = add_with_env(fake_blood(), "nope", ".", env)
+        match result {
+            .Err(.UnknownLibrary { name }) => assert name == "nope",
+            _ => assert false,
+        }
+        let log = read_log("/tmp/lymph-cli-test-unknown")
+        assert log.is_empty()
+    }
+}
+
+test "missing blood executable fails clearly" {
+    provide { std.sys.SystemProcess } {
+        let result = run_blood("/nonexistent/lymph-test-blood-xyz", ["test"])
+        match result {
+            .Err(.MissingBlood { program }) => {
+                assert program.contains("lymph-test-blood-xyz")
+            },
+            _ => assert false,
+        }
+    }
+}
+
+test "dispatch routes commands and rejects usage errors" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs } {
+        let env = fake_env("/tmp/lymph-cli-test-dispatch", "0")
+        let help = dispatch_with_env(fake_blood(), ["help"], ".", env.clone())
+        match help {
+            .Ok(code) => assert code == 0,
+            _ => assert false,
+        }
+        let empty = dispatch_with_env(fake_blood(), [], ".", env.clone())
+        match empty {
+            .Err(.Usage { .. }) => {},
+            _ => assert false,
+        }
+        let no_name = dispatch_with_env(fake_blood(), ["add"], ".", env.clone())
+        match no_name {
+            .Err(.Usage { message }) => assert message.contains("add <name>"),
+            _ => assert false,
+        }
+        let bogus = dispatch_with_env(fake_blood(), ["bogus"], ".", env.clone())
+        match bogus {
+            .Err(.Usage { message }) => assert message.contains("unknown command"),
+            _ => assert false,
+        }
+        let tested = dispatch_with_env(fake_blood(), ["test", "-k", "x"], ".", env)
+        match tested {
+            .Ok(code) => assert code == 0,
+            _ => assert false,
+        }
+        let log = read_log("/tmp/lymph-cli-test-dispatch")
+        assert log.starts_with("test\n")
+        assert library_relpath("core") == .Ok("core")
+        match library_relpath("nope") {
+            .Err(.UnknownLibrary { .. }) => {},
+            _ => assert false,
+        }
+        assert catalog_names().len() == 4
+    }
+}

@@ -1,0 +1,9 @@
+Package {
+    name: "lymph.tools"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "lymph", caps: [.Clock] }
+    ]
+    caps: [.Clock, .Fs]
+    test_caps: [.Clock, .Fs]
+}

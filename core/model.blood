@@ -1,0 +1,50 @@
+namespace lymph
+
+pub struct FakeState {
+    script: Vec<Result<Response, Error>>
+    recorded: Vec<Request>
+    next: u64
+}
+
+priv fn fake_state(move script: Vec<Result<Response, Error>>) -> FakeState {
+    FakeState { script, recorded: [], next: 0 }
+}
+
+pub fn fake_model(move script: Vec<Result<Response, Error>>) -> std.sync.Shared<std.sync.Mutex<FakeState>> {
+    std.sync.Shared.new_mutex<FakeState>(fake_state(move script))
+}
+
+pub fn fake_responses(move responses: Vec<Response>) -> std.sync.Shared<std.sync.Mutex<FakeState>> {
+    let script: Vec<Result<Response, Error>> = []
+    for response in move responses {
+        script.push(.Ok(response))
+    }
+    fake_model(move script)
+}
+
+pub service Model {
+    fn generate(request: Request) -> Response fails { Error }
+    fn recorded() -> Vec<Request> {
+        []
+    }
+}
+
+pub layer Model.Fake(move state: std.sync.Shared<std.sync.Mutex<FakeState>>): Model {
+    fn generate(request: Request) -> Response fails { Error } {
+        std.sync.Shared.with_mutex(state) { mut st =>
+            st.recorded.push(request.clone())
+            let i = st.next
+            st.next += 1
+            match st.script.get_cloned(i) {
+                .Some(item) => match item {
+                    .Ok(response) => response,
+                    .Err(error) => fail error,
+                },
+                .None => fail .Provider { status: 0, message: "fake model has no scripted response" },
+            }
+        }
+    }
+    fn recorded() -> Vec<Request> {
+        std.sync.Shared.with_mutex(state) { st => st.recorded.clone() }
+    }
+}

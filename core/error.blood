@@ -1,0 +1,35 @@
+namespace lymph
+
+@derive(std.Eq, std.Show, std.Json)
+pub enum Error {
+    Transport { message: str }
+    Provider { status: u64, message: str }
+    InvalidRequest { message: str }
+    InvalidOutput { message: str, attempts: u64 = 0 }
+    ToolFailed { name: str, message: str }
+    LimitExceeded { limit: str, value: u64 = 0 }
+    ApprovalDenied { tool: str }
+    Timeout { message: str }
+    ResponseTooLarge { limit: u64, actual: u64 = 0 }
+}
+
+pub fn Error.message(e: Error) -> str {
+    "lymph: $e"
+}
+
+// Actionable next step for each error kind. Messages are safe to show to
+// end users: they never contain API keys, request headers, or raw model or
+// server payloads.
+pub fn Error.hint(e: Error) -> str {
+    match e {
+        .Transport { .. } => "check that the local endpoint is running and reachable at the configured loopback URL",
+        .Provider { .. } => "check the local model server logs and the configured model name",
+        .InvalidRequest { .. } => "fix the request: check messages, tool definitions, and configuration values",
+        .InvalidOutput { .. } => "the model output did not match the requested schema; tighten the prompt/schema or raise max_attempts",
+        .ToolFailed { .. } => "inspect the tool arguments from the model and the tool handler",
+        .LimitExceeded { .. } => "raise the matching agent limit or shorten the conversation",
+        .ApprovalDenied { .. } => "approve side-effecting tools explicitly with an Approver policy if they should run",
+        .Timeout { .. } => "increase the timeout or check whether the local endpoint is busy",
+        .ResponseTooLarge { .. } => "raise the configured maximum response size or ask for shorter output",
+    }
+}

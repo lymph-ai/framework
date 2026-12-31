@@ -1,0 +1,245 @@
+namespace lymph.tools
+
+// Optional concrete tools. This package depends only on core; core never
+// depends on it. File tools are confined to an explicitly configured
+// workspace directory: absolute paths, `..` traversal, and symlink escapes
+// resolving outside the workspace are rejected.
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct AddArgs {
+    a: u64
+    b: u64
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct NumResult {
+    value: u64
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct TextArgs {
+    text: str
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct FilePathArgs {
+    path: str
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct FileWriteArgs {
+    path: str
+    content: str
+}
+
+impl lymph.ToolArgs for AddArgs {
+    fn schema_fields(a: AddArgs) -> Vec<lymph.FieldSchema> {
+        [lymph.FieldSchema.integer("a"), lymph.FieldSchema.integer("b")]
+    }
+}
+
+impl lymph.ToolArgs for TextArgs {
+    fn schema_fields(a: TextArgs) -> Vec<lymph.FieldSchema> {
+        [lymph.FieldSchema.string("text")]
+    }
+}
+
+impl lymph.ToolArgs for FilePathArgs {
+    fn schema_fields(a: FilePathArgs) -> Vec<lymph.FieldSchema> {
+        [lymph.FieldSchema.string("path")]
+    }
+}
+
+impl lymph.ToolArgs for FileWriteArgs {
+    fn schema_fields(a: FileWriteArgs) -> Vec<lymph.FieldSchema> {
+        [
+            lymph.FieldSchema.string("path"),
+            lymph.FieldSchema.string("content"),
+        ]
+    }
+}
+
+priv fn add_call(args_json: str) -> Result<str, lymph.Error> {
+    let args = lymph.decode_args<AddArgs>(args_json)?
+    lymph.encode_result(NumResult { value: args.a + args.b })
+}
+
+priv fn word_count_call(args_json: str) -> Result<str, lymph.Error> {
+    let args = lymph.decode_args<TextArgs>(args_json)?
+    let trimmed = args.text.trim()
+    let count: u64 = 0
+    if !trimmed.is_empty() {
+        count = 1
+        for ch in trimmed.chars() {
+            if ch == ' ' {
+                count += 1
+            }
+        }
+    }
+    lymph.encode_result(NumResult { value: count })
+}
+
+// A pure arithmetic tool and a read-only text tool.
+pub fn default_tools() -> Result<Vec<lymph.Tool>, lymph.Error> {
+    let add = lymph.typed_tool(
+        "add",
+        "add two integers",
+        .Pure,
+        lymph.args_schema<AddArgs>(AddArgs { a: 0, b: 0 }),
+        add_call,
+    )?
+    let words = lymph.typed_tool(
+        "word_count",
+        "count the words in a text",
+        .ReadOnly,
+        lymph.args_schema<TextArgs>(TextArgs { text: "" }),
+        word_count_call,
+    )?
+    .Ok([add, words])
+}
+
+// ---- Workspace-confined file tools ----
+
+priv fn is_inside(root: str, path: str) -> bool {
+    if root == "/" {
+        return path.starts_with("/")
+    }
+    path == root || path.starts_with("$root/")
+}
+
+pub fn confined_path(root: str, rel: str) -> Result<str, lymph.Error> needs { std.sys.Fs } {
+    if rel.trim().is_empty() {
+        return .Err(.InvalidRequest { message: "file path must not be empty" })
+    }
+    if std.path.is_abs(rel) || rel.starts_with("/") {
+        return .Err(.InvalidRequest {
+            message: "file path '$rel' must be relative to the workspace",
+        })
+    }
+    let root_norm = std.path.normalize(root)
+    let joined = std.path.normalize(std.path.join(root_norm.clone(), rel.clone()))
+    if !is_inside(root_norm.clone(), joined.clone()) {
+        return .Err(.InvalidRequest {
+            message: "file path '$rel' escapes the workspace",
+        })
+    }
+    let root_resolved_r = try std.sys.Fs.resolve(root_norm.clone())
+    let root_resolved = match root_resolved_r {
+        .Ok(value) => value,
+        .Err(_) => {
+            return .Err(.Transport { message: "workspace directory is not accessible" })
+        },
+    }
+    let resolved_r = try std.sys.Fs.resolve(joined.clone())
+    match resolved_r {
+        .Ok(resolved) => {
+            if is_inside(root_resolved.clone(), resolved.clone()) {
+                .Ok(joined)
+            } else {
+                .Err(.InvalidRequest {
+                    message: "file path '$rel' escapes the workspace",
+                })
+            }
+        },
+        .Err(_) => {
+            // The target may not exist yet (write): resolve its parent.
+            let parent = std.path.parent(joined.clone()) ?? root_norm.clone()
+            let parent_r = try std.sys.Fs.resolve(parent)
+            match parent_r {
+                .Ok(parent_resolved) => {
+                    if is_inside(root_resolved.clone(), parent_resolved.clone()) {
+                        .Ok(joined)
+                    } else {
+                        .Err(.InvalidRequest {
+                            message: "file path '$rel' escapes the workspace",
+                        })
+                    }
+                },
+                .Err(_) => .Err(.InvalidRequest {
+                    message: "parent directory for '$rel' does not exist",
+                }),
+            }
+        },
+    }
+}
+
+pub fn read_text_confined(root: str, rel: str) -> Result<str, lymph.Error> needs { std.sys.Fs } {
+    let path = confined_path(root, rel)?
+    let bytes_r = try std.sys.Fs.read_regular_bounded(path.clone(), 1_048_576)
+    match bytes_r {
+        .Ok(bytes) => match try bytes.to_str() {
+            .Ok(text) => .Ok(text),
+            .Err(_) => .Err(lymph.tool_failure("file_read", "file is not valid UTF-8 text")),
+        },
+        .Err(_) => .Err(lymph.tool_failure("file_read", "could not read file")),
+    }
+}
+
+priv fn str_to_bytes(text: str) -> Vec<u8> {
+    let buf = std.bytes.Bytes.new()
+    std.bytes.Bytes.push_str(mut buf, text.clone())
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+priv fn file_read_call(root: str, args_json: str) -> Result<str, lymph.Error> needs { std.sys.Fs } {
+    let args = lymph.decode_args<FilePathArgs>(args_json)?
+    read_text_confined(root, args.path.clone())
+}
+
+priv fn file_write_call(root: str, args_json: str) -> Result<str, lymph.Error> needs { std.sys.Fs } {
+    let args = lymph.decode_args<FileWriteArgs>(args_json)?
+    let path = confined_path(root, args.path.clone())?
+    let bytes = str_to_bytes(args.content.clone())
+    let size = bytes.len()
+    let written = try std.sys.Fs.write(path.clone(), bytes)
+    match written {
+        .Ok(_) => .Ok("wrote ${args.path} ($size bytes)"),
+        .Err(_) => .Err(lymph.tool_failure("file_write", "could not write file")),
+    }
+}
+
+priv fn params_or_empty(fields: Vec<lymph.FieldSchema>) -> str {
+    match lymph.tool_parameters_json(fields) {
+        .Ok(json) => json,
+        .Err(_) => "{}".clone(),
+    }
+}
+
+// File tools confined to `root`. `file_read` is read-only; `file_write` is
+// mutating and therefore requires approval in the agent loop.
+pub layer lymph.ToolRegistry.Files(move root: str): lymph.ToolRegistry needs { std.sys.Fs } {
+    fn specs() -> Vec<lymph.ToolSpec> {
+        [
+            lymph.ToolSpec {
+                name: "file_read",
+                description: "read a UTF-8 text file inside the workspace",
+                parameters_json: params_or_empty(
+                    lymph.args_schema<FilePathArgs>(FilePathArgs { path: "" }),
+                ),
+            },
+            lymph.ToolSpec {
+                name: "file_write",
+                description: "write a UTF-8 text file inside the workspace",
+                parameters_json: params_or_empty(
+                    lymph.args_schema<FileWriteArgs>(FileWriteArgs { path: "", content: "" }),
+                ),
+            },
+        ]
+    }
+
+    fn side_effect(name: str) -> lymph.SideEffect {
+        match name {
+            "file_read" => .ReadOnly,
+            "file_write" => .Mutating,
+            _ => .Unknown,
+        }
+    }
+
+    fn call(name: str, args_json: str) -> Result<str, lymph.Error> {
+        match name {
+            "file_read" => file_read_call(root.clone(), args_json.clone()),
+            "file_write" => file_write_call(root.clone(), args_json.clone()),
+            _ => .Err(lymph.tool_failure(name.clone(), "unknown tool")),
+        }
+    }
+}

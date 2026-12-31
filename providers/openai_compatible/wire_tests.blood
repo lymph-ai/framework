@@ -1,0 +1,172 @@
+namespace lymph.provider.openai_compatible
+
+priv fn test_config() -> Config {
+    Config.new("http://127.0.0.1:9999/v1", "test-model")
+}
+
+test "request_json preserves messages, tools, and options" {
+    let request = lymph.Request {
+        messages: [
+            lymph.Message.system("sys"),
+            lymph.Message.user("weather?"),
+            lymph.Message.assistant("", [
+                lymph.ToolCall {
+                    id: "call_1",
+                    name: "weather",
+                    arguments_json: "{\"city\":\"Cairo\"}",
+                },
+            ]),
+            lymph.Message.tool_result("call_1", "sunny", false),
+        ],
+        tools: [
+            lymph.ToolSpec {
+                name: "weather",
+                description: "Get weather",
+                parameters_json: "{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"}}}",
+            },
+        ],
+        options: lymph.GenerateOptions {
+            max_output_tokens: .Some(128),
+            temperature: .Some(0.25),
+        },
+    }
+    let json = request_json(test_config(), request)?
+    assert json.contains("\"model\":\"test-model\"")
+    assert json.contains("\"role\":\"system\",\"content\":\"sys\"")
+    assert json.contains("\"role\":\"user\",\"content\":\"weather?\"")
+    assert json.contains("\"tool_call_id\":\"call_1\"")
+    assert json.contains("\"tool_calls\":[{\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"weather\",\"arguments\":\"{\\\"city\\\":\\\"Cairo\\\"}\"}}]")
+    assert json.contains("\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"weather\",\"description\":\"Get weather\",\"parameters\":{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"}}}}}]")
+    assert !json.contains("\\\"parameters\\\"")
+    assert json.contains("\"max_tokens\":128")
+    assert json.contains("\"temperature\":0.25")
+
+    let parsed = std.json.Value.parse(json)?
+    let tools = parsed.get_view("tools") ?? fail lymph.Error.Transport { message: "missing tools" }
+    let first = tools.at_view(0) ?? fail lymph.Error.Transport { message: "missing tool" }
+    let function = first.get_view("function") ?? fail lymph.Error.Transport { message: "missing function" }
+    let parameters = function.get_view("parameters") ?? fail lymph.Error.Transport { message: "missing parameters" }
+    assert parameters.is_object()
+}
+
+test "request_json omits empty tools and validates tool parameters" {
+    let minimal = lymph.Request { messages: [lymph.Message.user("hi")] }
+    let json = request_json(test_config(), minimal)?
+    assert !json.contains("\"tools\"")
+    assert !json.contains("\"max_tokens\"")
+    assert !json.contains("\"temperature\"")
+
+    let bad_tool = lymph.Request {
+        messages: [lymph.Message.user("hi")],
+        tools: [
+            lymph.ToolSpec {
+                name: "broken",
+                description: "broken tool",
+                parameters_json: "{not json",
+            },
+        ],
+    }
+    let failed = try request_json(test_config(), bad_tool)
+    assert failed.is_err()
+    let err = failed.err() ?? .Transport { message: "unexpected" }
+    match err {
+        .InvalidRequest { message } => assert message.contains("broken"),
+        _ => assert false,
+    }
+}
+
+test "request_json rejects tool results without tool_call_id" {
+    let request = lymph.Request {
+        messages: [
+            lymph.Message.user("hi"),
+            lymph.Message { role: .Tool, content: "result" },
+        ],
+    }
+    let failed = try request_json(test_config(), request)
+    assert failed.is_err()
+    let err = failed.err() ?? .Transport { message: "unexpected" }
+    match err {
+        .InvalidRequest { message } => assert message.contains("tool_call_id"),
+        _ => assert false,
+    }
+}
+
+test "parse_response maps content, usage, stop reason, and tool calls" {
+    let body = "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"hello\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":4,\"total_tokens\":7}}"
+    let response = parse_response(200, body)?
+    assert response.message.role == .Assistant
+    assert response.message.content == "hello"
+    assert response.message.tool_calls.len() == 0
+    assert response.stop_reason == .Stop
+    assert response.usage.prompt_tokens == 3
+    assert response.usage.completion_tokens == 4
+    assert response.usage.total_tokens == 7
+
+    let tool_body = "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[{\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"weather\",\"arguments\":\"{\\\"city\\\":\\\"Cairo\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}"
+    let tool_response = parse_response(200, tool_body)?
+    assert tool_response.message.content == ""
+    assert tool_response.stop_reason == .ToolCalls
+    assert tool_response.message.tool_calls.len() == 1
+    assert tool_response.message.tool_calls[0].id == "call_1"
+    assert tool_response.message.tool_calls[0].name == "weather"
+    assert tool_response.message.tool_calls[0].arguments_json == "{\"city\":\"Cairo\"}"
+    assert tool_response.usage.total_tokens == 0
+
+    let length_body = "{\"choices\":[{\"message\":{\"content\":\"cut\"},\"finish_reason\":\"length\"}]}"
+    let length_response = parse_response(200, length_body)?
+    assert length_response.stop_reason == .Length
+
+    let unknown_body = "{\"choices\":[{\"message\":{\"content\":\"cut\"},\"finish_reason\":\"weird\"}]}"
+    let unknown_response = parse_response(200, unknown_body)?
+    assert unknown_response.stop_reason == .Other
+}
+
+test "parse_response rejects HTTP errors and malformed payloads" {
+    let http_error = try parse_response(500, "{\"error\":{}}")
+    assert http_error.is_err()
+    let http_err = http_error.err() ?? .Transport { message: "unexpected" }
+    match http_err {
+        .Provider { status, message } => {
+            assert status == 500
+            assert message.contains("500")
+        },
+        _ => assert false,
+    }
+
+    let invalid_json = try parse_response(200, "not json")
+    assert invalid_json.is_err()
+    let err = invalid_json.err() ?? .Transport { message: "unexpected" }
+    match err {
+        .Provider { status, message } => {
+            assert status == 200
+            assert message.contains("invalid JSON")
+        },
+        _ => assert false,
+    }
+
+    let missing_choices = try parse_response(200, "{}")
+    assert missing_choices.is_err()
+    let err = missing_choices.err() ?? .Transport { message: "unexpected" }
+    match err {
+        .Provider { message, .. } => assert message.contains("choices"),
+        _ => assert false,
+    }
+
+    let empty_choices = try parse_response(200, "{\"choices\":[]}")
+    assert empty_choices.is_err()
+
+    let bad_content = try parse_response(200, "{\"choices\":[{\"message\":{\"content\":5}}]}")
+    assert bad_content.is_err()
+
+    let missing_arguments = try parse_response(
+        200,
+        "{\"choices\":[{\"message\":{\"tool_calls\":[{\"id\":\"c\",\"function\":{\"name\":\"n\"}}]}}]}",
+    )
+    assert missing_arguments.is_err()
+
+    let bad_usage = try parse_response(
+        200,
+        "{\"choices\":[{\"message\":{\"content\":\"ok\"}}],\"usage\":{\"total_tokens\":\"many\"}}",
+    )
+    assert bad_usage.is_err()
+}

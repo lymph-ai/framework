@@ -1,0 +1,104 @@
+namespace lymph
+
+// Micro-benchmarks (Stage 9 baseline; see docs/performance.md). These
+// tests assert only completion and correctness under a generous bound;
+// timing numbers live in the performance document, not in assertions.
+
+test "bench message encode decode round trips" {
+    provide { std.sys.Clock.Live } {
+        let messages: Vec<Message> = [
+            Message.system("be concise"),
+            Message.user("weather in Cairo?"),
+            Message.assistant("", [
+                ToolCall { id: "call_1", name: "weather", arguments_json: "{\"city\":\"Cairo\"}" },
+            ]),
+            Message.tool_result("call_1", "sunny", false),
+            Message.assistant("It is sunny in Cairo.", []),
+        ]
+        let timer = std.time.Timer.start()
+        let checksum: u64 = 0
+        let i: u64 = 0
+        while i < 1000 {
+            let encoded = std.json.encode(messages.clone())
+            let decoded = std.json.decode<Vec<Message>>(encoded)?
+            assert decoded == messages
+            checksum += decoded.len()
+            i += 1
+        }
+        let elapsed = timer.elapsed_ms()
+        assert checksum == 5000
+        assert elapsed < 30_000
+    }
+}
+
+test "bench schema generation" {
+    provide { std.sys.Clock.Live } {
+        let fields: Vec<FieldSchema> = [
+            FieldSchema.string("name"),
+            FieldSchema.integer("age"),
+            FieldSchema.optional(FieldSchema.boolean("active")),
+            FieldSchema.with_default(FieldSchema.number("score"), "1.5"),
+        ]
+        let timer = std.time.Timer.start()
+        let total_len: u64 = 0
+        let i: u64 = 0
+        while i < 1000 {
+            let json = tool_parameters_json(fields.clone())?
+            total_len += json.len()
+            i += 1
+        }
+        let elapsed = timer.elapsed_ms()
+        assert total_len > 0
+        assert elapsed < 30_000
+    }
+}
+
+test "bench fake agent loop iterations" {
+    let tools_result = typed_tool(
+        "add",
+        "add",
+        .Pure,
+        [FieldSchema.integer("a"), FieldSchema.integer("b")],
+        add_call,
+    )
+    match tools_result {
+        .Err(_) => assert false,
+        .Ok(_tool) => {
+            provide { std.sys.Clock.Live } {
+                let timer = std.time.Timer.start()
+                let elapsed_runs: u64 = 0
+                let run: u64 = 0
+                while run < 100 {
+                    let fake_run = fake_responses([
+                        tool_response([call("c1", "add", "{\"a\":1,\"b\":2}")]),
+                        final_response("done"),
+                    ])
+                    provide {
+                        Model.Fake(move fake_run),
+                        ToolRegistry.Simple([add_tool()?]),
+                        Approver.Deny,
+                        std.sys.Clock.Fixed,
+                    } {
+                        let outcome = try run_agent(
+                            [Message.user("add")],
+                            AgentLimits {},
+                            GenerateOptions {},
+                        )
+                        match outcome {
+                            .Ok(response) => {
+                                if response.message.content == "done" {
+                                    elapsed_runs += 1
+                                }
+                            },
+                            .Err(_) => {},
+                        }
+                    }
+                    run += 1
+                }
+                let elapsed = timer.elapsed_ms()
+                assert elapsed_runs == 100
+                assert elapsed < 30_000
+            }
+        },
+    }
+}

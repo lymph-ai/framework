@@ -1,0 +1,708 @@
+namespace lymph.mcp
+
+// MCP client over stdio (newline-delimited JSON-RPC 2.0). The server is
+// spawned directly from the configured command and argument list (never
+// through a shell) and everything it returns is untrusted: MCP tools are
+// exposed as side-effecting (SideEffect.Unknown) so the agent loop always
+// requires approval for them, whatever the server declares. Every request
+// is bounded by a timeout and a maximum message size.
+
+pub struct ServerConfig {
+    name: str
+    command: str
+    args: Vec<str> = []
+    env: Vec<str> = []
+    timeout_ms: u64 = 10_000
+    max_message_bytes: u64 = 1_048_576
+}
+
+pub fn ServerConfig.new(move name: str, move command: str) -> ServerConfig {
+    ServerConfig { name, command }
+}
+
+pub fn validate_config(config: ServerConfig) -> Result<(), lymph.Error> {
+    if config.name.is_empty() || config.name.contains(":") {
+        return .Err(.InvalidRequest {
+            message: "MCP server name must be non-empty and contain no ':'",
+        })
+    }
+    if config.command.is_empty() {
+        return .Err(.InvalidRequest { message: "MCP server command must not be empty" })
+    }
+    if config.timeout_ms == 0 || config.timeout_ms > 3_600_000 {
+        return .Err(.InvalidRequest {
+            message: "MCP timeout_ms must be between 1 and 3600000",
+        })
+    }
+    if config.max_message_bytes == 0 || config.max_message_bytes > 16_777_216 {
+        return .Err(.InvalidRequest {
+            message: "MCP max_message_bytes must be between 1 and 16777216",
+        })
+    }
+    for entry in config.env.view_of() {
+        if !entry.contains("=") {
+            return .Err(.InvalidRequest {
+                message: "MCP env entries must use KEY=value form",
+            })
+        }
+    }
+    .Ok(())
+}
+
+pub struct Client {
+    config: ServerConfig
+    child: Option<std.sys.IoChild>
+    next_id: u64
+    buffer: std.bytes.Bytes
+    initialized: bool
+}
+
+priv fn mcp_err(move message: str) -> lymph.Error {
+    .Provider { status: 0, message }
+}
+
+pub fn Client.open(move config: ServerConfig) -> Result<Client, lymph.Error> needs { std.sys.Process } {
+    match validate_config(config.clone()) {
+        .Ok(_) => {},
+        .Err(error) => return .Err(error),
+    }
+    let cmd = std.sys.command(config.command.clone())
+    for arg in config.args.view_of() {
+        std.sys.arg(mut cmd, arg.clone())
+    }
+    match config.env.len() {
+        0 => {},
+        _ => {
+            cmd.env = .Some(config.env.clone())
+        },
+    }
+    let spawned = try std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())
+    match spawned {
+        .Ok(child) => .Ok(Client {
+            config,
+            child: .Some(child),
+            next_id: 1,
+            buffer: std.bytes.Bytes.new(),
+            initialized: false,
+        }),
+        .Err(_) => .Err(.Transport {
+            message: "could not start MCP server '${config.name}'",
+        }),
+    }
+}
+
+pub fn Client.close(move c: Client) -> () needs { std.sys.Process } {
+    let taken = std.mem.replace(mut c.child, .None)
+    match taken {
+        .Some(child) => {
+            let child = child
+            std.sys.IoChild.close_stdin(mut child)
+            let done = try std.sys.IoChild.close_exit(move child)
+            match done {
+                .Ok(_) => {},
+                .Err(_) => {},
+            }
+        },
+        .None => {},
+    }
+    let Client { config: _config, child: rest, next_id: _next, buffer: _buf, initialized: _init } = c
+    match rest {
+        .Some(child) => {
+            let child = child
+            std.sys.IoChild.close_stdin(mut child)
+            let done = try std.sys.IoChild.close_exit(move child)
+            match done {
+                .Ok(_) => {},
+                .Err(_) => {},
+            }
+        },
+        .None => {},
+    }
+}
+
+priv fn write_line(
+    mut child: std.sys.IoChild,
+    line: str,
+) -> Result<(), lymph.Error> needs { std.sys.Process } {
+    let text = "$line\n"
+    let written = try std.sys.IoChild.write_all(mut child, text)
+    match written {
+        .Ok(_) => .Ok(()),
+        .Err(_) => .Err(.Transport { message: "could not write to MCP server" }),
+    }
+}
+
+priv fn read_line(
+    mut child: std.sys.IoChild,
+    mut buf: std.bytes.Bytes,
+    max_bytes: u64,
+    deadline_ns: u64,
+) -> Result<str, lymph.Error> needs { std.sys.Process, std.sys.Clock } {
+    while true {
+        match find_newline(buf.view_of()) {
+            .Some(index) => {
+                let view = buf.view_of()
+                let line_view = view[0..index]
+                let line_buf = std.bytes.Bytes.new()
+                std.bytes.Bytes.push_bytes(mut line_buf, line_view)
+                let text_r = try line_buf.to_str()
+                let rest = std.bytes.Bytes.new()
+                std.bytes.Bytes.push_bytes(mut rest, view[index + 1..view.len()])
+                buf = rest
+                return match text_r {
+                    .Ok(text) => .Ok(text.clone()),
+                    .Err(_) => .Err(mcp_err("MCP server sent invalid UTF-8")),
+                }
+            },
+            .None => {},
+        }
+        if buf.len() > max_bytes {
+            return .Err(.ResponseTooLarge { limit: max_bytes, actual: buf.len() })
+        }
+        let now = std.sys.Clock.now()
+        if now >= deadline_ns {
+            return .Err(.Timeout { message: "timed out waiting for MCP server" })
+        }
+        let remaining_ns = deadline_ns - now
+        let chunk = std.bytes.Bytes.new()
+        let read_r = try std.sys.IoChild.read_stdout_within(mut child, mut chunk, remaining_ns)
+        match read_r {
+            .Ok(count) => {
+                if count == 0 {
+                    if std.sys.Clock.now() >= deadline_ns {
+                        return .Err(.Timeout { message: "timed out waiting for MCP server" })
+                    }
+                    return .Err(.Transport { message: "MCP server closed the connection" })
+                }
+                std.bytes.Bytes.push_bytes(mut buf, chunk.view_of())
+            },
+            .Err(_) => {
+                if std.sys.Clock.now() >= deadline_ns {
+                    return .Err(.Timeout { message: "timed out waiting for MCP server" })
+                }
+                return .Err(.Transport { message: "could not read from MCP server" })
+            },
+        }
+    }
+    .Err(.Transport { message: "MCP server closed the connection" })
+}
+
+priv fn find_newline(bytes: [u8]) -> Option<u64> {
+    let index: u64 = 0
+    while index < bytes.len() {
+        if bytes[index] == 10u8 {
+            return .Some(index)
+        }
+        index += 1
+    }
+    .None
+}
+
+priv fn parse_json(text: str) -> Result<std.json.Value, lymph.Error> {
+    let parsed = try std.json.Value.parse(text)
+    match parsed {
+        .Ok(value) => .Ok(value),
+        .Err(_) => .Err(mcp_err("MCP server sent malformed JSON")),
+    }
+}
+
+priv fn request_with_child(
+    mut child: std.sys.IoChild,
+    mut buf: std.bytes.Bytes,
+    config: ServerConfig,
+    method: str,
+    params_json: str,
+    request_id: u64,
+) -> Result<str, lymph.Error> needs { std.sys.Process, std.sys.Clock } {
+    let params = parse_json(params_json.clone())?
+    let builder = std.json.object()
+    builder.push("jsonrpc", std.json.Value.Str { value: "2.0" })
+    builder.push("id", std.json.Value.from_u64(request_id))
+    builder.push("method", std.json.Value.Str { value: method.clone() })
+    builder.push("params", params)
+    let line = std.json.encode(builder.finish())
+    write_line(mut child, line)?
+    let deadline_ns = std.sys.Clock.now() + config.timeout_ms * 1_000_000
+    while true {
+        let text = read_line(mut child, mut buf, config.max_message_bytes, deadline_ns)?
+        let value = parse_json(text)?
+        let response_id: Option<u64> = match value.get_view("id") {
+            .Some(id_value) => id_value.as_u64(),
+            .None => .None,
+        }
+        match response_id {
+            .Some(id) if id == request_id => {},
+            _ => continue,
+        }
+        match value.get_view("error") {
+            .Some(error_value) => {
+                let message = match error_value.get_view("message") {
+                    .Some(message_value) => match message_value.as_str() {
+                        .Some(text) => text.clone(),
+                        .None => "MCP server returned an error".clone(),
+                    },
+                    .None => "MCP server returned an error".clone(),
+                }
+                return .Err(mcp_err(message))
+            },
+            .None => {},
+        }
+        match value.get_view("result") {
+            .Some(result) => return .Ok(std.json.encode(result.clone())),
+            .None => return .Err(mcp_err("MCP server response has no result")),
+        }
+    }
+    .Err(mcp_err("MCP server response has no result"))
+}
+
+priv fn notify_with_child(
+    mut child: std.sys.IoChild,
+    method: str,
+) -> Result<(), lymph.Error> needs { std.sys.Process } {
+    let builder = std.json.object()
+    builder.push("jsonrpc", std.json.Value.Str { value: "2.0" })
+    builder.push("method", std.json.Value.Str { value: method.clone() })
+    builder.push("params", std.json.object().finish())
+    write_line(mut child, std.json.encode(builder.finish()))
+}
+
+priv fn drop_mcp_value(move value: McpState) -> () needs { std.sys.Process } {
+    let McpState { config: _config, client } = value
+    match client {
+        .Some(client) => Client.close(client),
+        .None => {},
+    }
+}
+
+priv fn drop_mcp_state(move state: std.sync.Shared<std.sync.Mutex<McpState>>) -> () needs { std.sys.Process } {
+    std.sync.Shared.release_mutex_with(move state) { move value => drop_mcp_value(move value) }
+}
+
+priv fn clone_config(c: ServerConfig) -> ServerConfig {
+    ServerConfig {
+        name: c.name.clone(),
+        command: c.command.clone(),
+        args: c.args.clone(),
+        env: c.env.clone(),
+        timeout_ms: c.timeout_ms,
+        max_message_bytes: c.max_message_bytes,
+    }
+}
+
+priv fn rebuild(
+    move config: ServerConfig,
+    move child: Option<std.sys.IoChild>,
+    next_id: u64,
+    move buffer: std.bytes.Bytes,
+    initialized: bool,
+) -> Client {
+    Client { config, child, next_id, buffer, initialized }
+}
+
+priv fn run_request(
+    move c: Client,
+    method: str,
+    params_json: str,
+) -> (Client, Result<str, lymph.Error>) needs { std.sys.Process, std.sys.Clock } {
+    let Client { config, child: child_opt, next_id, buffer, initialized } = c
+    match child_opt {
+        .None => (
+            rebuild(move config, .None, next_id, move buffer, initialized),
+            .Err(.Transport { message: "MCP server is not running" }),
+        ),
+        .Some(child) => {
+            let child = child
+            let next_id = next_id
+            let buffer = buffer
+            let initialized = initialized
+            let init_error: Option<lymph.Error> = .None
+            let mutable_initialized = initialized
+            if !mutable_initialized {
+                let init_params = "{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{},\"clientInfo\":{\"name\":\"lymph\",\"version\":\"0.1.0\"}}"
+                let init_id = next_id
+                next_id += 1
+                let init_result = request_with_child(
+                    mut child,
+                    mut buffer,
+                    config.clone(),
+                    "initialize",
+                    init_params.clone(),
+                    init_id,
+                )
+                match init_result {
+                    .Ok(_) => {
+                        let notified = notify_with_child(mut child, "notifications/initialized")
+                        match notified {
+                            .Ok(_) => {
+                                mutable_initialized = true
+                            },
+                            .Err(error) => {
+                                init_error = .Some(error.clone())
+                            },
+                        }
+                    },
+                    .Err(error) => {
+                        init_error = .Some(error.clone())
+                    },
+                }
+            }
+            match init_error {
+                .Some(error) => (
+                    rebuild(move config, .Some(child), next_id, move buffer, mutable_initialized),
+                    .Err(error.clone()),
+                ),
+                .None => {
+                    let request_id = next_id
+                    next_id += 1
+                    let result = request_with_child(
+                        mut child,
+                        mut buffer,
+                        config.clone(),
+                        method.clone(),
+                        params_json.clone(),
+                        request_id,
+                    )
+                    (
+                        rebuild(move config, .Some(child), next_id, move buffer, mutable_initialized),
+                        result,
+                    )
+                },
+            }
+        },
+    }
+}
+
+pub fn Client.request(
+    move c: Client,
+    method: str,
+    params_json: str,
+) -> (Client, Result<str, lymph.Error>) needs { std.sys.Process, std.sys.Clock } {
+    run_request(move c, method, params_json)
+}
+
+pub fn Client.list_tools(
+    move c: Client,
+) -> (Client, Result<Vec<lymph.ToolSpec>, lymph.Error>) needs { std.sys.Process, std.sys.Clock } {
+    let (c2, request_result) = Client.request(move c, "tools/list", "{}")
+    match request_result {
+        .Err(error) => (c2, .Err(error)),
+        .Ok(result_json) => {
+            let parsed = parse_json(result_json)
+            match parsed {
+                .Err(error) => (c2, .Err(error)),
+                .Ok(value) => (c2, extract_tools(value)),
+            }
+        },
+    }
+}
+
+priv fn extract_tools(value: std.json.Value) -> Result<Vec<lymph.ToolSpec>, lymph.Error> {
+    let tools = match value.get_view("tools") {
+        .Some(v) => v.clone(),
+        .None => return .Err(mcp_err("MCP tools/list response has no tools")),
+    }
+    if !tools.is_array() {
+        return .Err(mcp_err("MCP tools/list response tools must be an array"))
+    }
+    let out: Vec<lymph.ToolSpec> = []
+    let index: u64 = 0
+    while index < tools.len() {
+        let item = match tools.at_view(index) {
+            .Some(v) => v.clone(),
+            .None => return .Err(mcp_err("MCP tool entry is missing")),
+        }
+        let name = match item.get_view("name") {
+            .Some(v) => match v.as_str() {
+                .Some(text) => text.clone(),
+                .None => return .Err(mcp_err("MCP tool name must be a string")),
+            },
+            .None => return .Err(mcp_err("MCP tool entry has no name")),
+        }
+        let description = match item.get_view("description") {
+            .Some(v) => match v.as_str() {
+                .Some(text) => text.clone(),
+                .None => "".clone(),
+            },
+            .None => "".clone(),
+        }
+        let parameters_json = match item.get_view("inputSchema") {
+            .Some(v) => std.json.encode(v.clone()),
+            .None => "{}".clone(),
+        }
+        out.push(lymph.ToolSpec { name, description, parameters_json })
+        index += 1
+    }
+    .Ok(out)
+}
+
+pub fn Client.call_tool(
+    move c: Client,
+    tool_name: str,
+    args_json: str,
+) -> (Client, Result<str, lymph.Error>) needs { std.sys.Process, std.sys.Clock } {
+    let parsed_args = parse_json(args_json.clone())
+    match parsed_args {
+        .Err(error) => (c, .Err(error)),
+        .Ok(args) => {
+            let builder = std.json.object()
+            builder.push("name", std.json.Value.Str { value: tool_name.clone() })
+            builder.push("arguments", args)
+            let (c2, request_result) = Client.request(move c, "tools/call", std.json.encode(builder.finish()))
+            match request_result {
+                .Err(error) => (c2, .Err(error)),
+                .Ok(result_json) => {
+                    let parsed = parse_json(result_json)
+                    match parsed {
+                        .Err(error) => (c2, .Err(error)),
+                        .Ok(value) => (c2, extract_call_text(value, tool_name.clone())),
+                    }
+                },
+            }
+        },
+    }
+}
+
+priv fn extract_call_text(value: std.json.Value, tool_name: str) -> Result<str, lymph.Error> {
+    let is_error = match value.get_view("isError") {
+        .Some(v) => v.as_bool() ?? false,
+        .None => false,
+    }
+    let text = ""
+    match value.get_view("content") {
+        .Some(content) => {
+            if content.is_array() {
+                let index: u64 = 0
+                while index < content.len() {
+                    match content.at_view(index) {
+                        .Some(item) => {
+                            match item.get_view("text") {
+                                .Some(v) => match v.as_str() {
+                                    .Some(item_text) => {
+                                        if !text.is_empty() {
+                                            text = "$text\n"
+                                        }
+                                        text = "$text$item_text"
+                                    },
+                                    .None => {},
+                                },
+                                .None => {},
+                            }
+                        },
+                        .None => {},
+                    }
+                    index += 1
+                }
+            }
+        },
+        .None => {},
+    }
+    if text.is_empty() {
+        text = std.json.encode(value.clone())
+    }
+    if is_error {
+        return .Err(lymph.tool_failure(tool_name.clone(), text.clone()))
+    }
+    .Ok(text)
+}
+
+// ---- ToolRegistry bridge ----
+
+pub struct McpState {
+    config: ServerConfig
+    client: Option<Client>
+}
+
+pub fn mcp_state(move config: ServerConfig) -> std.sync.Shared<std.sync.Mutex<McpState>> {
+    std.sync.Shared.new_mutex<McpState>(McpState { config, client: .None })
+}
+
+pub fn close_mcp(state: std.sync.Shared<std.sync.Mutex<McpState>>) -> () needs { std.sys.Process } {
+    let taken: Option<Client> = std.sync.Shared.with_mutex(state) { mut st =>
+        std.mem.replace(mut st.client, .None)
+    }
+    match taken {
+        .Some(client) => Client.close(client),
+        .None => {},
+    }
+}
+
+priv fn prefixed_specs(
+    config: ServerConfig,
+    specs: Vec<lymph.ToolSpec>,
+) -> Vec<lymph.ToolSpec> {
+    let out: Vec<lymph.ToolSpec> = []
+    for spec in specs.view_of() {
+        out.push(lymph.ToolSpec {
+            name: "${config.name}:${spec.name}",
+            description: spec.description.clone(),
+            parameters_json: spec.parameters_json.clone(),
+        })
+    }
+    out
+}
+
+priv fn strip_server_prefix(config: ServerConfig, name: str) -> Option<str> {
+    let prefix = "${config.name}:"
+    if name.starts_with(prefix.clone()) {
+        let view: view str = name[prefix.len()..]
+        .Some(view.to_owned())
+    } else {
+        .None
+    }
+}
+
+priv fn take_client(
+    state: std.sync.Shared<std.sync.Mutex<McpState>>,
+) -> Option<Client> {
+    std.sync.Shared.with_mutex(state) { mut st =>
+        std.mem.replace(mut st.client, .None)
+    }
+}
+
+priv fn put_back_client(
+    state: std.sync.Shared<std.sync.Mutex<McpState>>,
+    move client: Client,
+) -> () needs { std.sys.Process } {
+    let old: Option<Client> = std.sync.Shared.with_mutex(state) { mut st =>
+        let previous = std.mem.replace(mut st.client, .Some(client))
+        previous
+    }
+    match old {
+        .Some(old_client) => Client.close(old_client),
+        .None => {},
+    }
+}
+
+priv fn open_client(move config: ServerConfig) -> Result<Client, lymph.Error> needs { std.sys.Process, std.sys.Clock } {
+    Client.open(move config)
+}
+
+priv fn ensure_specs(
+    state: std.sync.Shared<std.sync.Mutex<McpState>>,
+) -> Result<Vec<lymph.ToolSpec>, lymph.Error> needs { std.sys.Process, std.sys.Clock } {
+    let config = std.sync.Shared.with_mutex(state) { st => clone_config(st.config) }
+    let taken = take_client(state)
+    let client = match taken {
+        .Some(client) => client,
+        .None => match open_client(config.clone()) {
+            .Ok(client) => client,
+            .Err(error) => return .Err(error),
+        },
+    }
+    let (client, result) = Client.list_tools(move client)
+    match result {
+        .Ok(specs) => {
+            put_back_client(state, move client)
+            .Ok(specs)
+        },
+        .Err(error) => {
+            Client.close(client)
+            .Err(error)
+        },
+    }
+}
+
+priv fn call_remote(
+    state: std.sync.Shared<std.sync.Mutex<McpState>>,
+    tool_name: str,
+    args_json: str,
+) -> Result<str, lymph.Error> needs { std.sys.Process, std.sys.Clock } {
+    let config = std.sync.Shared.with_mutex(state) { st => clone_config(st.config) }
+    let taken = take_client(state)
+    let client = match taken {
+        .Some(client) => client,
+        .None => match open_client(config.clone()) {
+            .Ok(client) => client,
+            .Err(error) => return .Err(error),
+        },
+    }
+    let (client, result) = Client.call_tool(move client, tool_name.clone(), args_json.clone())
+    match result {
+        .Ok(text) => {
+            put_back_client(state, move client)
+            .Ok(text)
+        },
+        .Err(error) => {
+            Client.close(client)
+            .Err(error)
+        },
+    }
+}
+
+pub layer lymph.ToolRegistry.Mcp(
+    move state: std.sync.Shared<std.sync.Mutex<McpState>>,
+): lymph.ToolRegistry needs { std.sys.Process, std.sys.Clock } {
+    defer drop_mcp_state(move state)
+    fn specs() -> Vec<lymph.ToolSpec> {
+        match ensure_specs(state) {
+            .Ok(list) => {
+                let config = std.sync.Shared.with_mutex(state) { st => clone_config(st.config) }
+                prefixed_specs(config, list)
+            },
+            .Err(_) => [],
+        }
+    }
+
+    fn side_effect(name: str) -> lymph.SideEffect {
+        .Unknown
+    }
+
+    fn call(name: str, args_json: str) -> Result<str, lymph.Error> {
+        let config = std.sync.Shared.with_mutex(state) { st => clone_config(st.config) }
+        match strip_server_prefix(config.clone(), name.clone()) {
+            .Some(tool_name) => call_remote(state, tool_name, args_json.clone()),
+            .None => .Err(lymph.tool_failure(name.clone(), "unknown tool")),
+        }
+    }
+}
+
+pub layer lymph.ToolRegistry.Combined(
+    move local: Vec<lymph.Tool>,
+    move state: std.sync.Shared<std.sync.Mutex<McpState>>,
+): lymph.ToolRegistry needs { std.sys.Process, std.sys.Clock } {
+    defer drop_mcp_state(move state)
+    fn specs() -> Vec<lymph.ToolSpec> {
+        let out: Vec<lymph.ToolSpec> = []
+        for tool in local.view_of() {
+            out.push(tool.spec.clone())
+        }
+        match ensure_specs(state) {
+            .Ok(list) => {
+                let config = std.sync.Shared.with_mutex(state) { st => clone_config(st.config) }
+                let remote = prefixed_specs(config, list)
+                for spec in remote.view_of() {
+                    out.push(spec.clone())
+                }
+            },
+            .Err(_) => {},
+        }
+        out
+    }
+
+    fn side_effect(name: str) -> lymph.SideEffect {
+        for tool in local.view_of() {
+            if tool.spec.name == name {
+                return tool.side_effect
+            }
+        }
+        .Unknown
+    }
+
+    fn call(name: str, args_json: str) -> Result<str, lymph.Error> {
+        for tool in local.view_of() {
+            if tool.spec.name == name {
+                let f = tool.call
+                let result = f(args_json.clone())
+                match result {
+                    .Ok(text) => return .Ok(text.clone()),
+                    .Err(error) => return .Err(error.clone()),
+                }
+            }
+        }
+        let config = std.sync.Shared.with_mutex(state) { st => clone_config(st.config) }
+        match strip_server_prefix(config.clone(), name.clone()) {
+            .Some(tool_name) => call_remote(state, tool_name, args_json.clone()),
+            .None => .Err(lymph.tool_failure(name.clone(), "unknown tool")),
+        }
+    }
+}

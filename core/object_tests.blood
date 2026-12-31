@@ -1,0 +1,145 @@
+namespace lymph
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct Person {
+    name: str
+    age: u64
+}
+
+priv fn person_valid(p: Person) -> bool {
+    !p.name.is_empty()
+}
+
+priv fn json_reply(move content: str) -> Response {
+    Response {
+        message: Message.assistant(move content, []),
+        stop_reason: .Stop,
+        usage: Usage { prompt_tokens: 4, completion_tokens: 6, total_tokens: 10 },
+    }
+}
+
+test "generate_object succeeds on the first valid reply" {
+    let fake = fake_responses([json_reply("{\"name\":\"Ada\",\"age\":36}")])
+    provide { Model.Fake(move fake) } {
+        let out = generate_object<Person>(
+            [Message.user("describe Ada")],
+            ObjectOptions {},
+            person_valid,
+        )?
+        assert out.value.name == "Ada"
+        assert out.value.age == 36
+        assert out.attempts == 1
+        assert out.usage.total_tokens == 10
+        let recorded = Model.recorded()
+        assert recorded.len() == 1
+        let format = recorded[0].response_format_json ?? "missing"
+        assert format == "{\"type\":\"json_object\"}"
+    }
+}
+
+test "generate_object retries malformed JSON and then succeeds" {
+    let fake = fake_responses([
+        json_reply("not json at all"),
+        json_reply("{\"name\":\"Bo\",\"age\":7}"),
+    ])
+    provide { Model.Fake(move fake) } {
+        let out = generate_object<Person>(
+            [Message.user("describe Bo")],
+            ObjectOptions { max_attempts: 3 },
+            person_valid,
+        )?
+        assert out.value.name == "Bo"
+        assert out.attempts == 2
+        assert out.usage.total_tokens == 20
+        let recorded = Model.recorded()
+        assert recorded.len() == 2
+        assert recorded[1].messages.len() == 3
+        assert recorded[1].messages[2].content.contains("not valid structured output")
+    }
+}
+
+test "generate_object retries validator rejection and then succeeds" {
+    let fake = fake_responses([
+        json_reply("{\"name\":\"\",\"age\":7}"),
+        json_reply("{\"name\":\"Cy\",\"age\":9}"),
+    ])
+    provide { Model.Fake(move fake) } {
+        let out = generate_object<Person>(
+            [Message.user("describe Cy")],
+            ObjectOptions { max_attempts: 2 },
+            person_valid,
+        )?
+        assert out.value.name == "Cy"
+        assert out.attempts == 2
+    }
+}
+
+test "generate_object stops at the attempt bound with a typed error" {
+    let fake = fake_responses([
+        json_reply("bad one"),
+        json_reply("bad two"),
+        json_reply("{\"name\":\"Never\",\"age\":1}"),
+    ])
+    provide { Model.Fake(move fake) } {
+        let outcome = try generate_object<Person>(
+            [Message.user("describe someone")],
+            ObjectOptions { max_attempts: 2 },
+            person_valid,
+        )
+        match outcome {
+            .Err(.InvalidOutput { attempts, .. }) => assert attempts == 2,
+            _ => assert false,
+        }
+        assert Model.recorded().len() == 2
+    }
+}
+
+test "generate_object rejects bad schemas before calling the model" {
+    let fake = fake_responses([json_reply("{\"name\":\"Ada\",\"age\":36}")])
+    provide { Model.Fake(move fake) } {
+        let bad_json = try generate_object<Person>(
+            [Message.user("x")],
+            ObjectOptions { schema_json: "not json" },
+            person_valid,
+        )
+        match bad_json {
+            .Err(.InvalidRequest { message }) => assert message.contains("schema_json"),
+            _ => assert false,
+        }
+        let not_object = try generate_object<Person>(
+            [Message.user("x")],
+            ObjectOptions { schema_json: "[1,2]" },
+            person_valid,
+        )
+        match not_object {
+            .Err(.InvalidRequest { message }) => assert message.contains("object"),
+            _ => assert false,
+        }
+        let zero = try generate_object<Person>(
+            [Message.user("x")],
+            ObjectOptions { max_attempts: 0 },
+            person_valid,
+        )
+        match zero {
+            .Err(.InvalidRequest { message }) => assert message.contains("max_attempts"),
+            _ => assert false,
+        }
+        assert Model.recorded().len() == 0
+    }
+}
+
+test "generate_object forwards a json_schema response format" {
+    let fake = fake_responses([json_reply("{\"name\":\"Ada\",\"age\":36}")])
+    provide { Model.Fake(move fake) } {
+        let schema = "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"}},\"required\":[\"name\"]}"
+        let out = generate_object<Person>(
+            [Message.user("describe Ada")],
+            ObjectOptions { schema_json: schema.clone() },
+            person_valid,
+        )?
+        assert out.value.name == "Ada"
+        let format = Model.recorded()[0].response_format_json ?? "missing"
+        assert format.contains("\"json_schema\"")
+        assert format.contains("\"name\"")
+    }
+}

@@ -1,0 +1,60 @@
+namespace lymph
+
+pub fn Request.validate(r: Request) -> () fails { Error } {
+    let seen: Vec<str> = []
+    let index: u64 = 0
+    for message in r.messages {
+        match message.role {
+            .Tool => {
+                let id = match message.tool_call_id {
+                    .Some(value) => value,
+                    .None => fail .InvalidRequest {
+                        message: "tool result message at index $index is missing tool_call_id",
+                    },
+                }
+                if !seen.contains(id) {
+                    fail .InvalidRequest {
+                        message: "tool result message at index $index references unknown tool_call_id '$id'",
+                    }
+                }
+            },
+            .Assistant => {
+                if message.tool_call_id is .Some(_) {
+                    fail .InvalidRequest {
+                        message: "assistant message at index $index must not have tool_call_id",
+                    }
+                }
+                for call in message.tool_calls {
+                    if call.id.is_empty() {
+                        fail .InvalidRequest {
+                            message: "assistant tool call at index $index has an empty id",
+                        }
+                    }
+                    seen.push(call.id.clone())
+                }
+            },
+            .System | .User => {
+                if message.tool_call_id is .Some(_) {
+                    fail .InvalidRequest {
+                        message: "non-tool message at index $index must not have tool_call_id",
+                    }
+                }
+                if message.tool_calls.len() > 0 {
+                    fail .InvalidRequest {
+                        message: "non-assistant message at index $index must not have tool_calls",
+                    }
+                }
+            },
+        }
+        index += 1
+    }
+}
+
+pub fn generate_text(
+    move messages: Vec<Message>,
+    move options: GenerateOptions,
+) -> Response needs { Model } fails { Error } {
+    let request = Request { messages, options }
+    request.validate()?
+    Model.generate(request)?
+}

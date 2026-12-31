@@ -1,0 +1,10 @@
+Package {
+    name: "lymph.cli"
+    version: "0.1.0"
+    entry: "lymph.cli.main"
+    deps: [
+        Dep { name: "lymph", caps: [.Clock] }
+    ]
+    caps: [.Clock, .Env, .Fs, .Process, .Stdio]
+    test_caps: [.Clock, .Env, .Fs, .Process, .Stdio]
+}

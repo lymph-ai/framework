@@ -1,0 +1,6 @@
+namespace lymph_example_quickstart
+
+test "quickstart demo completes with the fake model" {
+    assert run_demo()
+    assert main() == 0
+}

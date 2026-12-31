@@ -1,0 +1,6 @@
+namespace lymph_example_structured
+
+test "structured example decodes and validates the reply" {
+    assert run_demo()
+    assert main() == 0
+}

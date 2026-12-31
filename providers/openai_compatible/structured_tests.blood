@@ -1,0 +1,91 @@
+namespace lymph.provider.openai_compatible
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct StructuredPerson {
+    name: str
+    age: u64
+}
+
+priv fn structured_valid(p: StructuredPerson) -> bool {
+    !p.name.is_empty()
+}
+
+test "request_json forwards response_format as a JSON object" {
+    let request = lymph.Request {
+        messages: [lymph.Message.user("hi")],
+        response_format_json: .Some("{\"type\":\"json_object\"}"),
+    }
+    let json = request_json(test_config(), request)?
+    assert json.contains("\"response_format\":{\"type\":\"json_object\"}")
+    let bad = lymph.Request {
+        messages: [lymph.Message.user("hi")],
+        response_format_json: .Some("not json"),
+    }
+    let failed = try request_json(test_config(), bad)
+    match failed {
+        .Err(.InvalidRequest { message }) => assert message.contains("response_format_json"),
+        _ => assert false,
+    }
+}
+
+priv fn structured_payload() -> str {
+    let person = std.json.object()
+    person.push("name", std.json.Value.Str { value: "Ada" })
+    person.push("age", std.json.Value.from_u64(36))
+    let content = person.finish().encode()
+    let message = std.json.object()
+    message.push("role", std.json.Value.Str { value: "assistant" })
+    message.push("content", std.json.Value.Str { value: content.clone() })
+    let choice = std.json.object()
+    choice.push("message", message.finish())
+    choice.push("finish_reason", std.json.Value.Str { value: "stop" })
+    let choices = std.buf.new<std.json.Value>()
+    std.buf.push(mut choices, choice.finish())
+    let root = std.json.object()
+    root.push("choices", std.json.Value.List { items: choices })
+    let body = root.finish().encode()
+    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${body.len}\r\nConnection: close\r\n\r\n$body"
+}
+
+test "generate_object works through the provider fake server" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.Poll.Live, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let config = Config { base_url: "http://127.0.0.1:${port}/v1", model: "test-model" }
+        let payload = structured_payload()
+        scope {
+            let server = fork {
+                try {
+                    serve_once(listener, payload, .Some("\"response_format\":{\"type\":\"json_schema\""), 0)?
+                } catch {
+                    std.sys.IoError { .. } => false,
+                    std.Malformed { .. } => false,
+                }
+            }
+            let exchange_ok = false
+            provide { lymph.Model.OpenAICompatible(move config) } {
+                let options = lymph.ObjectOptions {
+                    max_attempts: 1,
+                    schema_json: "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"},\"age\":{\"type\":\"integer\"}},\"required\":[\"name\",\"age\"]}",
+                }
+                let outcome = try lymph.generate_object<StructuredPerson>(
+                    [lymph.Message.user("describe Ada")],
+                    options,
+                    structured_valid,
+                )
+                match outcome {
+                    .Ok(out) => {
+                        assert out.value.name == "Ada"
+                        assert out.value.age == 36
+                        assert out.attempts == 1
+                        exchange_ok = true
+                    },
+                    .Err(_) => {},
+                }
+            }
+            assert exchange_ok
+            assert std.tasks.Task.join_ok(move server)
+        }
+    }
+}

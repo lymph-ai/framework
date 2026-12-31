@@ -1,0 +1,405 @@
+namespace lymph
+
+// Heterogeneous typed-tools spike (Stage 4 API gate): two tools with
+// different argument, result, and error shapes registered in one Agent.
+// Blood 0.0.22 has no trait objects and closures cannot be stored, so
+// handlers are named functions with an erased JSON signature; each handler
+// decodes into its concrete argument type and encodes its concrete result
+// type via decode_args/encode_result. See docs/blood-issues.md.
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct AddArgs {
+    a: u64
+    b: u64
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct ShoutArgs {
+    text: str
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct NumResult {
+    value: u64
+}
+
+impl ToolArgs for AddArgs {
+    fn schema_fields(a: AddArgs) -> Vec<FieldSchema> {
+        [FieldSchema.integer("a"), FieldSchema.integer("b")]
+    }
+}
+
+impl ToolArgs for ShoutArgs {
+    fn schema_fields(a: ShoutArgs) -> Vec<FieldSchema> {
+        [FieldSchema.string("text")]
+    }
+}
+
+priv fn add_run(args: AddArgs) -> Result<NumResult, Error> {
+    .Ok(NumResult { value: args.a + args.b })
+}
+
+priv fn add_call(args_json: str) -> Result<str, Error> {
+    let args = decode_args<AddArgs>(args_json)?
+    let out = add_run(args)?
+    encode_result(out)
+}
+
+priv fn shout_run(args: ShoutArgs) -> Result<str, Error> {
+    if args.text.is_empty() {
+        return .Err(tool_failure("shout", "text must not be empty"))
+    }
+    .Ok(args.text.clone())
+}
+
+priv fn shout_call(args_json: str) -> Result<str, Error> {
+    let args = decode_args<ShoutArgs>(args_json)?
+    shout_run(args)
+}
+
+priv fn fail_call(args_json: str) -> Result<str, Error> {
+    .Err(tool_failure("explode", "kaboom"))
+}
+
+priv fn mutate_call(args_json: str) -> Result<str, Error> {
+    let args = decode_args<ShoutArgs>(args_json)?
+    .Ok("mutated:${args.text}")
+}
+
+priv fn add_tool() -> Result<Tool, Error> {
+    typed_tool(
+        "add",
+        "add two integers",
+        .Pure,
+        args_schema<AddArgs>(AddArgs { a: 0, b: 0 }),
+        add_call,
+    )
+}
+
+priv fn shout_tool() -> Result<Tool, Error> {
+    typed_tool(
+        "shout",
+        "return the text unchanged (fails on empty text)",
+        .ReadOnly,
+        args_schema<ShoutArgs>(ShoutArgs { text: "" }),
+        shout_call,
+    )
+}
+
+priv fn fail_tool() -> Result<Tool, Error> {
+    typed_tool("explode", "always fails", .Pure, [], fail_call)
+}
+
+priv fn mutate_tool() -> Result<Tool, Error> {
+    typed_tool(
+        "mutate",
+        "side-effecting tool used for approval tests",
+        .Mutating,
+        args_schema<ShoutArgs>(ShoutArgs { text: "" }),
+        mutate_call,
+    )
+}
+
+priv fn undeclared_tool() -> Tool {
+    Tool.undeclared(
+        ToolSpec { name: "mystery", description: "no declared side effect", parameters_json: "{}" },
+        mutate_call,
+    )
+}
+
+priv fn tool_response(move calls: Vec<ToolCall>) -> Response {
+    Response {
+        message: Message.assistant("", move calls),
+        stop_reason: .ToolCalls,
+        usage: Usage { prompt_tokens: 2, completion_tokens: 1, total_tokens: 3 },
+    }
+}
+
+priv fn final_response(move text: str) -> Response {
+    Response {
+        message: Message.assistant(move text, []),
+        stop_reason: .Stop,
+        usage: Usage { prompt_tokens: 2, completion_tokens: 3, total_tokens: 5 },
+    }
+}
+
+priv fn call(move id: str, move name: str, move args: str) -> ToolCall {
+    ToolCall { id, name, arguments_json: args }
+}
+
+test "spike heterogeneous typed tools run in one agent" {
+    let tools: Vec<Tool> = [add_tool()?, shout_tool()?]
+    let fake = fake_responses([
+        tool_response([
+            call("call_1", "add", "{\"a\":2,\"b\":3}"),
+            call("call_2", "shout", "{\"text\":\"hello\"}"),
+        ]),
+        final_response("done"),
+    ])
+    provide {
+        Model.Fake(move fake),
+        ToolRegistry.Simple(move tools),
+        Approver.Deny,
+        std.sys.Clock.Fixed,
+    } {
+        let response = run_agent(
+            [Message.user("use your tools")],
+            AgentLimits {},
+            GenerateOptions {},
+        )?
+        assert response.message.content == "done"
+        let recorded = Model.recorded()
+        assert recorded.len() == 2
+        assert recorded[0].tools.len() == 2
+        assert recorded[0].tools[0].parameters_json.contains("\"required\":[\"a\",\"b\"]")
+        assert recorded[0].tools[1].parameters_json.contains("\"required\":[\"text\"]")
+        let follow_up = recorded[1].messages.clone()
+        assert follow_up.len() == 4
+        assert follow_up[2].role == .Tool
+        assert follow_up[2].content == "{\"value\":5}"
+        assert !follow_up[2].is_error
+        assert follow_up[3].content == "hello"
+        assert !follow_up[3].is_error
+    }
+}
+
+test "unknown tool becomes error result and loop continues" {
+    let tools: Vec<Tool> = [add_tool()?]
+    let fake = fake_responses([
+        tool_response([call("c1", "nosuchtool", "{}")]),
+        final_response("recovered"),
+    ])
+    provide {
+        Model.Fake(move fake),
+        ToolRegistry.Simple(move tools),
+        Approver.Deny,
+        std.sys.Clock.Fixed,
+    } {
+        let response = run_agent([Message.user("hi")], AgentLimits {}, GenerateOptions {})?
+        assert response.message.content == "recovered"
+        let recorded = Model.recorded()
+        let tool_msg = recorded[1].messages[2].clone()
+        assert tool_msg.is_error
+        assert tool_msg.content.contains("unknown tool")
+    }
+}
+
+test "malformed tool args become error result and loop continues" {
+    let tools: Vec<Tool> = [add_tool()?]
+    let fake = fake_responses([
+        tool_response([call("c1", "add", "not json")]),
+        final_response("recovered"),
+    ])
+    provide {
+        Model.Fake(move fake),
+        ToolRegistry.Simple(move tools),
+        Approver.Deny,
+        std.sys.Clock.Fixed,
+    } {
+        let response = run_agent([Message.user("hi")], AgentLimits {}, GenerateOptions {})?
+        assert response.message.content == "recovered"
+        let tool_msg = Model.recorded()[1].messages[2].clone()
+        assert tool_msg.is_error
+        assert tool_msg.content.contains("failed")
+    }
+}
+
+test "failing tool becomes error result and loop continues" {
+    let tools: Vec<Tool> = [fail_tool()?]
+    let fake = fake_responses([
+        tool_response([call("c1", "explode", "{}")]),
+        final_response("recovered"),
+    ])
+    provide {
+        Model.Fake(move fake),
+        ToolRegistry.Simple(move tools),
+        Approver.Deny,
+        std.sys.Clock.Fixed,
+    } {
+        let response = run_agent([Message.user("hi")], AgentLimits {}, GenerateOptions {})?
+        assert response.message.content == "recovered"
+        let tool_msg = Model.recorded()[1].messages[2].clone()
+        assert tool_msg.is_error
+        assert tool_msg.content.contains("kaboom")
+    }
+}
+
+test "side-effecting tool is denied by default and loop continues" {
+    let tools: Vec<Tool> = [mutate_tool()?]
+    let fake = fake_responses([
+        tool_response([call("c1", "mutate", "{\"text\":\"x\"}")]),
+        final_response("understood"),
+    ])
+    provide {
+        Model.Fake(move fake),
+        ToolRegistry.Simple(move tools),
+        Approver.Deny,
+        std.sys.Clock.Fixed,
+    } {
+        let response = run_agent([Message.user("hi")], AgentLimits {}, GenerateOptions {})?
+        assert response.message.content == "understood"
+        let tool_msg = Model.recorded()[1].messages[2].clone()
+        assert tool_msg.is_error
+        assert tool_msg.content.contains("approval denied")
+        assert !tool_msg.content.contains("mutated:")
+    }
+}
+
+test "side-effecting tool runs when fake approver allows" {
+    let tools: Vec<Tool> = [mutate_tool()?]
+    let approver = fake_approver(true)
+    let fake = fake_responses([
+        tool_response([call("c1", "mutate", "{\"text\":\"x\"}")]),
+        final_response("done"),
+    ])
+    provide {
+        Model.Fake(move fake),
+        ToolRegistry.Simple(move tools),
+        Approver.Fake(move approver),
+        std.sys.Clock.Fixed,
+    } {
+        let response = run_agent([Message.user("hi")], AgentLimits {}, GenerateOptions {})?
+        assert response.message.content == "done"
+        let tool_msg = Model.recorded()[1].messages[2].clone()
+        assert !tool_msg.is_error
+        assert tool_msg.content == "mutated:x"
+        let asked = Approver.recorded()
+        assert asked.len() == 1
+        assert asked[0] == "mutate"
+    }
+}
+
+test "undeclared tool is treated as side-effecting" {
+    let tools: Vec<Tool> = [undeclared_tool()]
+    let fake = fake_responses([
+        tool_response([call("c1", "mystery", "{\"text\":\"x\"}")]),
+        final_response("understood"),
+    ])
+    provide {
+        Model.Fake(move fake),
+        ToolRegistry.Simple(move tools),
+        Approver.Deny,
+        std.sys.Clock.Fixed,
+    } {
+        let response = run_agent([Message.user("hi")], AgentLimits {}, GenerateOptions {})?
+        assert response.message.content == "understood"
+        let tool_msg = Model.recorded()[1].messages[2].clone()
+        assert tool_msg.is_error
+        assert tool_msg.content.contains("approval denied")
+    }
+}
+
+test "max_steps limit stops the loop with a typed error" {
+    let tools: Vec<Tool> = [add_tool()?]
+    let fake = fake_responses([
+        tool_response([call("c1", "add", "{\"a\":1,\"b\":1}")]),
+        tool_response([call("c2", "add", "{\"a\":1,\"b\":1}")]),
+        tool_response([call("c3", "add", "{\"a\":1,\"b\":1}")]),
+    ])
+    provide {
+        Model.Fake(move fake),
+        ToolRegistry.Simple(move tools),
+        Approver.AllowAll,
+        std.sys.Clock.Fixed,
+    } {
+        let limits = AgentLimits { max_steps: 2 }
+        let outcome = try run_agent([Message.user("hi")], limits, GenerateOptions {})
+        match outcome {
+            .Err(.LimitExceeded { limit, value }) => {
+                assert limit == "max_steps"
+                assert value == 2
+            },
+            _ => assert false,
+        }
+        assert Model.recorded().len() == 2
+    }
+}
+
+test "max_tool_calls limit stops with a typed error" {
+    let tools: Vec<Tool> = [add_tool()?]
+    let fake = fake_responses([
+        tool_response([
+            call("c1", "add", "{\"a\":1,\"b\":1}"),
+            call("c2", "add", "{\"a\":2,\"b\":2}"),
+        ]),
+        final_response("never reached"),
+    ])
+    provide {
+        Model.Fake(move fake),
+        ToolRegistry.Simple(move tools),
+        Approver.AllowAll,
+        std.sys.Clock.Fixed,
+    } {
+        let limits = AgentLimits { max_tool_calls: 1 }
+        let outcome = try run_agent([Message.user("hi")], limits, GenerateOptions {})
+        match outcome {
+            .Err(.LimitExceeded { limit, .. }) => assert limit == "max_tool_calls",
+            _ => assert false,
+        }
+    }
+}
+
+test "wall clock timeout stops before the model call" {
+    let tools: Vec<Tool> = [add_tool()?]
+    let fake = fake_responses([final_response("never")])
+    provide {
+        Model.Fake(move fake),
+        ToolRegistry.Simple(move tools),
+        Approver.AllowAll,
+        std.sys.Clock.Fixed,
+    } {
+        let limits = AgentLimits { timeout_ms: .Some(0) }
+        let outcome = try run_agent([Message.user("hi")], limits, GenerateOptions {})
+        match outcome {
+            .Err(.Timeout { .. }) => {},
+            _ => assert false,
+        }
+        assert Model.recorded().len() == 0
+    }
+}
+
+test "output token cap stops with a typed error" {
+    let tools: Vec<Tool> = []
+    let big = Response {
+        message: Message.assistant("long answer", []),
+        stop_reason: .Stop,
+        usage: Usage { prompt_tokens: 1, completion_tokens: 100, total_tokens: 101 },
+    }
+    let fake = fake_responses([big])
+    provide {
+        Model.Fake(move fake),
+        ToolRegistry.Simple(move tools),
+        Approver.AllowAll,
+        std.sys.Clock.Fixed,
+    } {
+        let limits = AgentLimits { max_output_tokens: .Some(10) }
+        let outcome = try run_agent([Message.user("hi")], limits, GenerateOptions {})
+        match outcome {
+            .Err(.LimitExceeded { limit, value }) => {
+                assert limit == "max_output_tokens"
+                assert value == 100
+            },
+            _ => assert false,
+        }
+    }
+}
+
+test "fatal model error aborts the run" {
+    let tools: Vec<Tool> = []
+    let script: Vec<Result<Response, Error>> = [
+        .Err(.Provider { status: 503, message: "down" }),
+    ]
+    let fake = fake_model(move script)
+    provide {
+        Model.Fake(move fake),
+        ToolRegistry.Simple(move tools),
+        Approver.AllowAll,
+        std.sys.Clock.Fixed,
+    } {
+        let outcome = try run_agent([Message.user("hi")], AgentLimits {}, GenerateOptions {})
+        match outcome {
+            .Err(.Provider { status, .. }) => assert status == 503,
+            _ => assert false,
+        }
+    }
+}

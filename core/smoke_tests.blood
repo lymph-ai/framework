@@ -1,0 +1,14 @@
+namespace lymph
+
+test "core defaults are sane" {
+    assert AgentLimits.default().max_steps == 10
+    assert ObjectOptions.default().max_attempts == 3
+    assert GenerateOptions.default().max_output_tokens == .None
+}
+
+test "error hints are actionable and safe" {
+    assert Error.hint(.Timeout { message: "x" }).contains("timeout")
+    assert Error.hint(.LimitExceeded { limit: "max_steps", value: 3 }).contains("limit")
+    assert Error.hint(.ApprovalDenied { tool: "write" }).contains("approve")
+    assert !Error.hint(.Provider { status: 500, message: "secret-key-leak-check" }).contains("secret-key-leak-check")
+}

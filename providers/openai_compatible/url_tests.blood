@@ -1,0 +1,83 @@
+namespace lymph.provider.openai_compatible
+
+priv fn expect_invalid_base_url(raw: str) {
+    let failed = try parse_base_url(raw)
+    assert failed.is_err()
+    let err = failed.err() ?? .Transport { message: "unexpected" }
+    match err {
+        .InvalidRequest { .. } => {},
+        _ => assert false,
+    }
+}
+
+test "base url parser accepts loopback hosts and paths" {
+    let parsed = parse_base_url("http://127.0.0.1:8080/v1")?
+    assert parsed.host == "127.0.0.1"
+    assert parsed.port == 8080
+    assert parsed.path == "/v1"
+    assert !parsed.is_ipv6()
+    assert parsed.chat_completions_path() == "/v1/chat/completions"
+
+    let localhost_url = parse_base_url("http://localhost")?
+    assert localhost_url.host == "localhost"
+    assert localhost_url.port == 80
+    assert localhost_url.path == ""
+    assert localhost_url.chat_completions_path() == "/chat/completions"
+
+    let v6 = parse_base_url("http://[::1]:9000/v1/")?
+    assert v6.host == "::1"
+    assert v6.port == 9000
+    assert v6.path == "/v1"
+    assert v6.is_ipv6()
+
+    let slash = parse_base_url("http://127.0.0.1:1234/")?
+    assert slash.path == ""
+    assert slash.chat_completions_path() == "/chat/completions"
+}
+
+test "base url parser rejects insecure or non-loopback URLs" {
+    expect_invalid_base_url("https://127.0.0.1:8080/v1")
+    expect_invalid_base_url("http://example.com/v1")
+    expect_invalid_base_url("http://192.168.1.10:8080/v1")
+    expect_invalid_base_url("http://0.0.0.0:8080/v1")
+    expect_invalid_base_url("http://user@127.0.0.1:8080/v1")
+    expect_invalid_base_url("http://127.0.0.1:8080/v1?x=1")
+    expect_invalid_base_url("http://127.0.0.1:8080/v1#frag")
+    expect_invalid_base_url("http://127.0.0.1:0/v1")
+    expect_invalid_base_url("http://127.0.0.1:65536/v1")
+    expect_invalid_base_url("http://127.0.0.1:abc/v1")
+    expect_invalid_base_url("http://[::1/v1")
+    expect_invalid_base_url("http://::1/v1")
+    expect_invalid_base_url("ftp://127.0.0.1/v1")
+    expect_invalid_base_url("")
+}
+
+test "config validation rejects unsafe values" {
+    let bad_model = Config { base_url: "http://127.0.0.1:8080/v1", model: "  " }
+    let failed_model = try validate_config(bad_model)
+    assert failed_model.is_err()
+
+    let bad_timeout = Config {
+        base_url: "http://127.0.0.1:8080/v1",
+        model: "test-model",
+        timeout_ms: 0,
+    }
+    let failed_timeout = try validate_config(bad_timeout)
+    assert failed_timeout.is_err()
+
+    let bad_limit = Config {
+        base_url: "http://127.0.0.1:8080/v1",
+        model: "test-model",
+        max_response_bytes: 0,
+    }
+    let failed_limit = try validate_config(bad_limit)
+    assert failed_limit.is_err()
+
+    let bad_key = Config {
+        base_url: "http://127.0.0.1:8080/v1",
+        model: "test-model",
+        api_key: .Some("line1\r\nline2"),
+    }
+    let failed_key = try validate_config(bad_key)
+    assert failed_key.is_err()
+}

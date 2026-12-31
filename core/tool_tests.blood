@@ -1,0 +1,84 @@
+namespace lymph
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct ToolTestAddArgs {
+    a: u64
+    b: u64
+}
+
+impl ToolArgs for ToolTestAddArgs {
+    fn schema_fields(a: ToolTestAddArgs) -> Vec<FieldSchema> {
+        [FieldSchema.integer("a"), FieldSchema.integer("b")]
+    }
+}
+
+test "tool parameters include required fields" {
+    let json = tool_parameters_json([
+        FieldSchema.string("text"),
+        FieldSchema.integer("count"),
+    ])?
+    assert json.contains("\"type\":\"object\"")
+    assert json.contains("\"text\"")
+    assert json.contains("\"integer\"")
+    assert json.contains("\"required\":[\"text\",\"count\"]")
+}
+
+test "optional and default fields are not required" {
+    let json = tool_parameters_json([
+        FieldSchema.string("name"),
+        FieldSchema.optional(FieldSchema.integer("count")),
+        FieldSchema.with_default(FieldSchema.boolean("loud"), "true"),
+    ])?
+    assert json.contains("\"required\":[\"name\"]")
+    assert json.contains("\"count\"")
+    assert json.contains("\"default\":true")
+}
+
+test "schema fields come from the ToolArgs trait" {
+    let fields = args_schema<ToolTestAddArgs>(ToolTestAddArgs { a: 0, b: 0 })
+    assert fields.len() == 2
+    let json = tool_parameters_json(fields)?
+    assert json.contains("\"required\":[\"a\",\"b\"]")
+}
+
+test "duplicate unsupported and invalid fields are refused" {
+    let dup = tool_parameters_json([
+        FieldSchema.string("x"),
+        FieldSchema.integer("x"),
+    ])
+    match dup {
+        .Err(.InvalidRequest { message }) => assert message.contains("duplicate"),
+        _ => assert false,
+    }
+    let bad_type = tool_parameters_json([
+        FieldSchema { name: "x", json_type: "widget" },
+    ])
+    match bad_type {
+        .Err(.InvalidRequest { message }) => assert message.contains("unsupported"),
+        _ => assert false,
+    }
+    let bad_default = tool_parameters_json([
+        FieldSchema.with_default(FieldSchema.string("x"), "not json"),
+    ])
+    match bad_default {
+        .Err(.InvalidRequest { message }) => assert message.contains("default"),
+        _ => assert false,
+    }
+    let empty = tool_parameters_json([FieldSchema.string("")])
+    match empty {
+        .Err(.InvalidRequest { .. }) => {},
+        _ => assert false,
+    }
+}
+
+test "side effect classes are fail closed" {
+    assert !SideEffect.Pure.requires_approval()
+    assert !SideEffect.ReadOnly.requires_approval()
+    assert SideEffect.Mutating.requires_approval()
+    assert SideEffect.Unknown.requires_approval()
+    assert SideEffect.from_meta("pure") == .Pure
+    assert SideEffect.from_meta("read_only") == .ReadOnly
+    assert SideEffect.from_meta("mutating") == .Mutating
+    assert SideEffect.from_meta("surprise") == .Unknown
+    assert SideEffect.from_meta("") == .Unknown
+}

@@ -1,0 +1,128 @@
+namespace lymph.provider.openai_compatible
+
+pub struct BaseUrl {
+    host: str
+    port: u16
+    path: str
+}
+
+priv fn invalid(move message: str) -> lymph.Error {
+    .InvalidRequest { message }
+}
+
+pub fn BaseUrl.is_ipv6(base: BaseUrl) -> bool {
+    base.host == "::1"
+}
+
+fn parse_port(text: str) -> u16 fails { lymph.Error } {
+    let value = try {
+        std.num.parse_u64(text)?
+    } catch {
+        std.Malformed { .. } => fail invalid("base_url has an invalid port"),
+        std.Overflow {} => fail invalid("base_url port is too large"),
+    }
+    if value == 0 || value > 65535 {
+        fail invalid("base_url port must be between 1 and 65535")
+    }
+    value.to_u16()
+}
+
+pub fn parse_base_url(raw: str) -> BaseUrl fails { lymph.Error } {
+    let s = raw.trim().clone()
+    if s.starts_with("https://") {
+        fail invalid(
+            "base_url must use plain http:// on loopback; https is not supported because Blood TLS is unaudited (use a localhost TLS proxy)",
+        )
+    }
+    if !s.starts_with("http://") {
+        fail invalid("base_url must start with http:// and point to a loopback address")
+    }
+    if s.len() <= 7 {
+        fail invalid("base_url is missing a host")
+    }
+    let rest = s[7..].clone()
+    if rest.is_empty() {
+        fail invalid("base_url is missing a host")
+    }
+    if rest.contains("@") {
+        fail invalid("base_url must not contain userinfo or credentials")
+    }
+
+    let slash = std.text.find_sub_in(rest, 0, rest.len(), "/")
+    let authority = match slash {
+        .Some(index) => rest[..index].clone(),
+        .None => rest.clone(),
+    }
+    let raw_path = match slash {
+        .Some(index) => rest[index..].clone(),
+        .None => "",
+    }
+    if authority.is_empty() {
+        fail invalid("base_url is missing a host")
+    }
+    if raw_path.contains("?") || raw_path.contains("#") {
+        fail invalid("base_url must not contain a query string or fragment")
+    }
+    if raw_path.contains(" ") || raw_path.contains("\r") || raw_path.contains("\n") {
+        fail invalid("base_url path contains invalid characters")
+    }
+
+    let path = raw_path
+    while path.len() > 1 && path.ends_with("/") {
+        path = path[..path.len() - 1].clone()
+    }
+    if path == "/" {
+        path = ""
+    }
+
+    if authority.starts_with("[") {
+        let close = match std.text.find_sub_in(authority, 0, authority.len(), "]") {
+            .Some(index) => index,
+            .None => fail invalid("base_url has an invalid IPv6 host"),
+        }
+        let host = authority[1..close].clone()
+        if host != "::1" {
+            fail invalid("base_url host must be loopback (127.0.0.1, localhost, or [::1])")
+        }
+        let remainder = authority[close + 1..].clone()
+        let port = if remainder.is_empty() {
+            80
+        } else if remainder.starts_with(":") {
+            parse_port(remainder[1..])?
+        } else {
+            fail invalid("base_url has an invalid host/port")
+        }
+        return BaseUrl { host: "::1", port, path }
+    }
+
+    let colon_count = std.text.count(authority, ":")
+    if colon_count > 1 {
+        fail invalid("base_url has an invalid host/port")
+    }
+    let host = if colon_count == 1 {
+        let idx = match std.text.find_sub_in(authority, 0, authority.len(), ":") {
+            .Some(index) => index,
+            .None => fail invalid("base_url has an invalid host/port"),
+        }
+        let host = authority[..idx].clone()
+        let port = parse_port(authority[idx + 1..])?
+        if host != "127.0.0.1" && host != "localhost" {
+            fail invalid("base_url host must be loopback (127.0.0.1, localhost, or [::1]); non-loopback plain HTTP is refused")
+        }
+        return BaseUrl { host, port, path }
+    } else {
+        authority.clone()
+    }
+    if host != "127.0.0.1" && host != "localhost" {
+        fail invalid("base_url host must be loopback (127.0.0.1, localhost, or [::1]); non-loopback plain HTTP is refused")
+    }
+    BaseUrl { host, port: 80, path }
+}
+
+pub fn BaseUrl.chat_completions_path(base: BaseUrl) -> str {
+    if base.path.is_empty() {
+        "/chat/completions"
+    } else {
+        "${base.path}/chat/completions"
+    }
+}

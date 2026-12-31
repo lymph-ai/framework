@@ -1,0 +1,126 @@
+namespace lymph
+
+priv fn reply(move content: str) -> Response {
+    Response {
+        message: Message.assistant(move content, []),
+        stop_reason: .Stop,
+        usage: Usage { prompt_tokens: 2, completion_tokens: 3, total_tokens: 5 },
+    }
+}
+
+test "generate_text with fake model returns scripted response and records request" {
+    let fake = fake_responses([reply("hello")])
+    provide { Model.Fake(move fake) } {
+        let response = generate_text(
+            [Message.user("hi")],
+            GenerateOptions { max_output_tokens: .Some(64) },
+        )?
+        assert response.message.content == "hello"
+        assert response.stop_reason == .Stop
+        assert response.usage.total_tokens == 5
+        let recorded = Model.recorded()
+        assert recorded.len() == 1
+        assert recorded[0].messages.len() == 1
+        let max = recorded[0].options.max_output_tokens ?? 0
+        assert max == 64
+    }
+}
+
+test "generate_text propagates scripted model error" {
+    let script: Vec<Result<Response, Error>> = [
+        .Err(.Provider { status: 500, message: "boom" }),
+    ]
+    let fake = fake_model(move script)
+    provide { Model.Fake(move fake) } {
+        let failed = try generate_text([Message.user("hi")], GenerateOptions {})
+        assert failed.is_err()
+        let err = failed.err() ?? .Transport { message: "unexpected" }
+        match err {
+            .Provider { status, message } => {
+                assert status == 500
+                assert message == "boom"
+            },
+            _ => assert false,
+        }
+    }
+}
+
+test "missing scripted response fails with typed provider error" {
+    let fake = fake_responses([])
+    provide { Model.Fake(move fake) } {
+        let failed = try generate_text([Message.user("hi")], GenerateOptions {})
+        assert failed.is_err()
+        let err = failed.err() ?? .Transport { message: "unexpected" }
+        match err {
+            .Provider { status, .. } => assert status == 0,
+            _ => assert false,
+        }
+    }
+}
+
+test "tool message without tool_call_id is rejected" {
+    let messages: Vec<Message> = [
+        Message.user("hi"),
+        Message { role: .Tool, content: "result" },
+    ]
+    let fake = fake_responses([])
+    provide { Model.Fake(move fake) } {
+        let failed = try generate_text(move messages, GenerateOptions {})
+        assert failed.is_err()
+        let err = failed.err() ?? .Transport { message: "unexpected" }
+        match err {
+            .InvalidRequest { message } => assert message.contains("missing tool_call_id"),
+            _ => assert false,
+        }
+    }
+}
+
+test "tool message with unknown tool_call_id is rejected" {
+    let messages: Vec<Message> = [
+        Message.user("hi"),
+        Message.tool_result("unknown_id", "result", false),
+    ]
+    let fake = fake_responses([])
+    provide { Model.Fake(move fake) } {
+        let failed = try generate_text(move messages, GenerateOptions {})
+        assert failed.is_err()
+        let err = failed.err() ?? .Transport { message: "unexpected" }
+        match err {
+            .InvalidRequest { message } => assert message.contains("unknown tool_call_id"),
+            _ => assert false,
+        }
+    }
+}
+
+test "valid tool result matching assistant call passes validation" {
+    let messages: Vec<Message> = [
+        Message.user("weather?"),
+        Message.assistant("", [ToolCall { id: "call_1", name: "weather", arguments_json: "{}" }]),
+        Message.tool_result("call_1", "sunny", false),
+    ]
+    let fake = fake_responses([reply("done")])
+    provide { Model.Fake(move fake) } {
+        let response = generate_text(move messages, GenerateOptions {})?
+        assert response.message.content == "done"
+    }
+}
+
+test "non-assistant tool calls are rejected" {
+    let messages: Vec<Message> = [
+        Message {
+            role: .User,
+            content: "hi",
+            tool_calls: [ToolCall { id: "x", name: "bad", arguments_json: "{}" }],
+        },
+    ]
+    let fake = fake_responses([])
+    provide { Model.Fake(move fake) } {
+        let failed = try generate_text(move messages, GenerateOptions {})
+        assert failed.is_err()
+        let err = failed.err() ?? .Transport { message: "unexpected" }
+        match err {
+            .InvalidRequest { message } => assert message.contains("tool_calls"),
+            _ => assert false,
+        }
+    }
+}

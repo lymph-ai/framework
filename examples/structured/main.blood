@@ -1,0 +1,54 @@
+namespace lymph_example_structured
+
+// Structured output: generate_object decodes the reply into a typed
+// Person with std.Json, runs the caller validator, and retries a bounded
+// number of times (cost: one model call per attempt). The demo uses the
+// scripted fake model so it runs offline.
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct Person {
+    name: str
+    age: u64
+}
+
+pub fn person_valid(p: Person) -> bool {
+    !p.name.is_empty() && p.age >= 18
+}
+
+pub fn describe_adult() -> lymph.ObjectOutput<Person> needs { lymph.Model } fails { lymph.Error } {
+    lymph.generate_object<Person>(
+        [lymph.Message.user("Describe an adult named Ada, age 36, as JSON")],
+        lymph.ObjectOptions {
+            max_attempts: 2,
+            schema_json: "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"},\"age\":{\"type\":\"integer\"}},\"required\":[\"name\",\"age\"]}",
+        },
+        person_valid,
+    )?
+}
+
+pub fn run_demo() -> bool {
+    let fake = lymph.fake_responses([
+        lymph.Response {
+            message: lymph.Message.assistant("{\"name\":\"Ada\",\"age\":36}", []),
+            stop_reason: .Stop,
+            usage: lymph.Usage { prompt_tokens: 14, completion_tokens: 9, total_tokens: 23 },
+        },
+    ])
+    provide { lymph.Model.Fake(move fake) } {
+        let outcome = try describe_adult()
+        match outcome {
+            .Ok(out) => {
+                out.value.name == "Ada" && out.value.age == 36 && out.attempts == 1
+            },
+            .Err(_) => false,
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    if run_demo() {
+        0
+    } else {
+        1
+    }
+}

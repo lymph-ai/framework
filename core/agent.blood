@@ -1,0 +1,175 @@
+namespace lymph
+
+// Bounded agent loop: call the model, execute requested tools, append tool
+// results preserving tool_call_id, and repeat until a final answer or a
+// limit. Tool failures and denied approvals become error tool results and
+// the loop continues within limits; only exhausted limits and fatal model
+// or transport errors abort the run.
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct AgentLimits {
+    max_steps: u64 = 10
+    max_tool_calls: u64 = 20
+    max_output_tokens: Option<u64> = .None
+    timeout_ms: Option<u64> = .None
+}
+
+pub fn AgentLimits.default() -> AgentLimits {
+    AgentLimits {}
+}
+
+// ---- Approval ----
+
+pub service Approver {
+    fn approve(tool: str, args_json: str) -> bool
+    fn recorded() -> Vec<str> {
+        []
+    }
+}
+
+pub layer Approver.Deny: Approver {
+    fn approve(tool: str, args_json: str) -> bool {
+        false
+    }
+}
+
+pub layer Approver.AllowAll: Approver {
+    fn approve(tool: str, args_json: str) -> bool {
+        true
+    }
+}
+
+pub struct FakeApproverState {
+    allow: bool
+    recorded: Vec<str>
+}
+
+priv fn fake_approver_state(allow: bool) -> FakeApproverState {
+    FakeApproverState { allow, recorded: [] }
+}
+
+pub fn fake_approver(allow: bool) -> std.sync.Shared<std.sync.Mutex<FakeApproverState>> {
+    std.sync.Shared.new_mutex<FakeApproverState>(fake_approver_state(allow))
+}
+
+pub layer Approver.Fake(move state: std.sync.Shared<std.sync.Mutex<FakeApproverState>>): Approver {
+    fn approve(tool: str, args_json: str) -> bool {
+        std.sync.Shared.with_mutex(state) { mut st =>
+            st.recorded.push(tool.clone())
+            st.allow
+        }
+    }
+
+    fn recorded() -> Vec<str> {
+        std.sync.Shared.with_mutex(state) { st => st.recorded.clone() }
+    }
+}
+
+priv fn safe_error_text(e: Error) -> str {
+    match e {
+        .Transport { message } => message.clone(),
+        .Provider { message, .. } => message.clone(),
+        .InvalidRequest { message } => message.clone(),
+        .InvalidOutput { message, .. } => message.clone(),
+        .ToolFailed { message, .. } => message.clone(),
+        .LimitExceeded { limit, .. } => "limit exceeded: $limit".clone(),
+        .ApprovalDenied { tool } => "approval denied for tool '$tool'".clone(),
+        .Timeout { message } => message.clone(),
+        .ResponseTooLarge { limit, .. } => "response too large (limit $limit bytes)".clone(),
+    }
+}
+
+pub fn run_agent(
+    move messages: Vec<Message>,
+    move limits: AgentLimits,
+    options: GenerateOptions,
+) -> Response needs { Model, ToolRegistry, Approver, std.sys.Clock } fails { Error } {
+    let history = messages
+    let specs = ToolRegistry.specs()
+    let steps: u64 = 0
+    let tool_calls_used: u64 = 0
+    let started = std.sys.Clock.now()
+    while true {
+        if steps >= limits.max_steps {
+            fail .LimitExceeded { limit: "max_steps", value: steps }
+        }
+        match limits.timeout_ms {
+            .Some(ms) => {
+                // std.sys.Clock.now() is nanoseconds; timeout_ms is milliseconds.
+                let limit_ns = if ms > 9_000_000_000_000u64 {
+                    9_223_372_036_854_775_807u64
+                } else {
+                    ms * 1_000_000
+                }
+                if std.sys.Clock.now() >= started + limit_ns {
+                    fail .Timeout { message: "agent run timed out after $ms ms" }
+                }
+            },
+            .None => {},
+        }
+        let request = Request {
+            messages: history.clone(),
+            tools: specs.clone(),
+            options: options.clone(),
+        }
+        request.validate()?
+        let response = Model.generate(request)?
+        steps += 1
+        match limits.max_output_tokens {
+            .Some(cap) => {
+                if response.usage.completion_tokens > cap {
+                    fail .LimitExceeded {
+                        limit: "max_output_tokens",
+                        value: response.usage.completion_tokens,
+                    }
+                }
+            },
+            .None => {},
+        }
+        if response.message.tool_calls.len() == 0 {
+            return response
+        }
+        history.push(response.message.clone())
+        for call in response.message.tool_calls.view_of() {
+            if tool_calls_used >= limits.max_tool_calls {
+                fail .LimitExceeded { limit: "max_tool_calls", value: tool_calls_used }
+            }
+            tool_calls_used += 1
+            let call_id = call.id.clone()
+            let call_name = call.name.clone()
+            let call_args = call.arguments_json.clone()
+            match find_spec(specs.clone(), call_name.clone()) {
+                .None => {
+                    history.push(Message.tool_error(
+                        call_id,
+                        "unknown tool '$call_name': tool is not registered; use a listed tool or answer without tools",
+                    ))
+                },
+                .Some(_) => {
+                    let effect = ToolRegistry.side_effect(call_name.clone())
+                    if effect.requires_approval() && !Approver.approve(call_name.clone(), call_args.clone()) {
+                        history.push(Message.tool_error(
+                            call_id,
+                            "approval denied for side-effecting tool '$call_name'",
+                        ))
+                    } else {
+                        let outcome = ToolRegistry.call(call_name.clone(), call_args.clone())
+                        match outcome {
+                            .Ok(content) => {
+                                history.push(Message.tool_result(call_id, content, false))
+                            },
+                            .Err(error) => {
+                                let detail = safe_error_text(error)
+                                history.push(Message.tool_error(
+                                    call_id,
+                                    "tool '$call_name' failed: $detail",
+                                ))
+                            },
+                        }
+                    }
+                },
+            }
+        }
+    }
+    fail .LimitExceeded { limit: "max_steps", value: steps }
+}

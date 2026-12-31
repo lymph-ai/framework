@@ -1,0 +1,99 @@
+namespace lymph
+
+// Structured output: generate_object[T] asks the model for JSON matching a
+// schema, decodes it into T with std.Json, and runs a caller validator.
+// Retries are strictly bounded by max_attempts; exhaustion fails with a
+// typed InvalidOutput error. Diagnostics never include the raw model
+// output (which may contain sensitive data), only safe fixed reasons.
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct ObjectOptions {
+    max_attempts: u64 = 3
+    schema_json: str = "{}"
+}
+
+pub fn ObjectOptions.default() -> ObjectOptions {
+    ObjectOptions {}
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct ObjectOutput<T> {
+    value: T
+    attempts: u64
+    usage: Usage = Usage {}
+}
+
+priv fn response_format_for(schema_json: str) -> Result<str, Error> {
+    let parsed = try std.json.Value.parse(schema_json.clone())
+    match parsed {
+        .Err(_) => .Err(.InvalidRequest {
+            message: "structured output schema_json is not valid JSON",
+        }),
+        .Ok(value) => {
+            if !value.is_object() {
+                return .Err(.InvalidRequest {
+                    message: "structured output schema_json must be a JSON object",
+                })
+            }
+            if schema_json.trim() == "{}" {
+                .Ok("{\"type\":\"json_object\"}")
+            } else {
+                .Ok("{\"type\":\"json_schema\",\"json_schema\":{\"name\":\"lymph_object\",\"schema\":$schema_json,\"strict\":true}}")
+            }
+        },
+    }
+}
+
+pub fn generate_object<T: std.Json + std.Clone>(
+    move messages: Vec<Message>,
+    options: ObjectOptions,
+    validate: fn(T) -> bool,
+) -> ObjectOutput<T> needs { Model } fails { Error } {
+    if options.max_attempts == 0 {
+        fail .InvalidRequest { message: "generate_object max_attempts must be at least 1" }
+    }
+    let response_format = response_format_for(options.schema_json.clone())?
+    let history = messages
+    let attempts: u64 = 0
+    let usage = Usage {}
+    while attempts < options.max_attempts {
+        attempts += 1
+        let request = Request {
+            messages: history.clone(),
+            options: GenerateOptions {},
+            response_format_json: .Some(response_format.clone()),
+        }
+        request.validate()?
+        let response = Model.generate(request)?
+        usage.prompt_tokens += response.usage.prompt_tokens
+        usage.completion_tokens += response.usage.completion_tokens
+        usage.total_tokens += response.usage.total_tokens
+        let decoded = try std.json.decode<T>(response.message.content.clone())
+        let reason: Option<str> = .None
+        match decoded {
+            .Ok(value) => {
+                if validate(value.clone()) {
+                    return ObjectOutput { value, attempts, usage }
+                }
+                reason = .Some("the decoded value failed validation")
+            },
+            .Err(_) => {
+                reason = .Some("the output was not valid JSON for the requested type")
+            },
+        }
+        if attempts < options.max_attempts {
+            let detail = match reason {
+                .Some(text) => text.clone(),
+                .None => "the output did not match the requested schema".clone(),
+            }
+            history.push(response.message.clone())
+            history.push(Message.user(
+                "Your previous reply was not valid structured output: $detail. Reply with only JSON matching the requested schema, with no extra prose.",
+            ))
+        }
+    }
+    fail .InvalidOutput {
+        message: "structured output did not validate after $attempts attempt(s)",
+        attempts,
+    }
+}

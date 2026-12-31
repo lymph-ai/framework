@@ -1,0 +1,11 @@
+Workspace {
+    members: [
+        "core",
+        "providers/*",
+        "tools",
+        "mcp",
+        "cli",
+        "examples/*",
+    ]
+    toolchain: "0.0.22"
+}

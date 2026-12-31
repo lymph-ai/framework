@@ -1,0 +1,10 @@
+Package {
+    name: "lymph-example-agent"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "lymph", caps: [.Clock, .Fs] },
+        Dep { name: "lymph.tools", caps: [.Clock, .Fs] }
+    ],
+    caps: [.Clock, .Fs]
+    test_caps: [.Clock, .Fs]
+}

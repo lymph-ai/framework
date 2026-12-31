@@ -1,0 +1,58 @@
+namespace lymph_example_agent
+
+// Typed tool agent: a scripted fake model asks for the pure `add` tool
+// from lymph.tools, the agent loop executes it, returns the result to the
+// model, and the model answers. Side-effecting tools would additionally
+// go through the Approver (Deny below would stop them with an error tool
+// result; `add` is Pure so it needs no approval).
+
+pub fn run_demo() -> bool {
+    let tools_result = lymph.tools.default_tools()
+    match tools_result {
+        .Err(_) => false,
+        .Ok(tools) => {
+            let fake = lymph.fake_responses([
+                lymph.Response {
+                    message: lymph.Message.assistant("", [
+                        lymph.ToolCall {
+                            id: "call_1",
+                            name: "add",
+                            arguments_json: "{\"a\":20,\"b\":22}",
+                        },
+                    ]),
+                    stop_reason: .ToolCalls,
+                    usage: lymph.Usage { prompt_tokens: 12, completion_tokens: 8, total_tokens: 20 },
+                },
+                lymph.Response {
+                    message: lymph.Message.assistant("The answer is 42.", []),
+                    stop_reason: .Stop,
+                    usage: lymph.Usage { prompt_tokens: 30, completion_tokens: 5, total_tokens: 35 },
+                },
+            ])
+            provide {
+                lymph.Model.Fake(move fake),
+                lymph.ToolRegistry.Simple(move tools),
+                lymph.Approver.Deny,
+                std.sys.Clock.Fixed,
+            } {
+                let outcome = try lymph.run_agent(
+                    [lymph.Message.user("What is 20 + 22? Use your tools.")],
+                    lymph.AgentLimits {},
+                    lymph.GenerateOptions {},
+                )
+                match outcome {
+                    .Ok(response) => response.message.content == "The answer is 42.",
+                    .Err(_) => false,
+                }
+            }
+        },
+    }
+}
+
+pub fn main() -> u8 {
+    if run_demo() {
+        0
+    } else {
+        1
+    }
+}

@@ -1,0 +1,39 @@
+namespace lymph.provider.openai_compatible
+
+priv fn expect_transport_error(raw: str) {
+    let failed = try parse_http_response(raw)
+    assert failed.is_err()
+    let err = failed.err() ?? .InvalidRequest { message: "unexpected" }
+    match err {
+        .Transport { .. } => {},
+        _ => assert false,
+    }
+}
+
+test "http response parser reads content-length and plain bodies" {
+    let response = parse_http_response("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello world")?
+    assert response.status == 200
+    assert response.body == "hello"
+    assert response.is_success()
+
+    let plain = parse_http_response("HTTP/1.0 201 Created\r\nX-Test: yes\r\n\r\npayload")?
+    assert plain.status == 201
+    assert plain.body == "payload"
+}
+
+test "http response parser decodes chunked bodies" {
+    let raw = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n"
+    let response = parse_http_response(raw)?
+    assert response.status == 200
+    assert response.body == "hello world"
+}
+
+test "http response parser rejects malformed responses" {
+    expect_transport_error("")
+    expect_transport_error("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhi")
+    expect_transport_error("NOT HTTP\r\n\r\n")
+    expect_transport_error("HTTP/1.1 abc OK\r\n\r\n")
+    expect_transport_error("HTTP/1.1 200 OK\r\nContent-Length: nope\r\n\r\n")
+    expect_transport_error("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n")
+    expect_transport_error("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello")
+}

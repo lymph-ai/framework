@@ -1,0 +1,48 @@
+namespace lymph
+
+test "full multi-step conversation round-trips JSON" {
+    let call = ToolCall {
+        id: "call_1",
+        name: "weather",
+        arguments_json: "{\"city\":\"Cairo\"}",
+    }
+    let messages: Vec<Message> = [
+        Message.system("be concise"),
+        Message.user("weather in Cairo?"),
+        Message.assistant("", [ToolCall { id: "call_1", name: "weather", arguments_json: "{\"city\":\"Cairo\"}" }]),
+        Message.tool_result("call_1", "sunny", false),
+        Message.assistant("It is sunny in Cairo.", []),
+    ]
+    let text = std.json.encode(messages)
+    let back = std.json.decode<Vec<Message>>(text)?
+    assert back.len() == 5
+    assert back[0].role == .System
+    assert back[2].role == .Assistant
+    assert back[2].tool_calls.len() == 1
+    assert back[2].tool_calls[0].id == "call_1"
+    assert back[2].tool_calls[0].name == "weather"
+    assert back[2].tool_calls[0].arguments_json == call.arguments_json
+    assert back[3].role == .Tool
+    let id = back[3].tool_call_id ?? "missing"
+    assert id == "call_1"
+    assert back[4].content == "It is sunny in Cairo."
+}
+
+test "assistant tool calls survive re-encoding" {
+    let message = Message.assistant("", [
+        ToolCall { id: "a", name: "first", arguments_json: "{}" },
+        ToolCall { id: "b", name: "second", arguments_json: "{\"n\":2}" },
+    ])
+    let encoded = std.json.encode(message)
+    let decoded = std.json.decode<Message>(encoded)?
+    assert decoded.tool_calls.len() == 2
+    assert decoded.tool_calls[1].id == "b"
+    assert decoded.tool_calls[1].arguments_json == "{\"n\":2}"
+}
+
+test "message fields default when decoding minimal JSON" {
+    let decoded = std.json.decode<Message>("{\"role\":\"User\",\"content\":\"hi\"}")?
+    assert decoded.role == .User
+    assert decoded.tool_calls.len() == 0
+    assert decoded.tool_call_id == .None
+}

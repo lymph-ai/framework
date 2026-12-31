@@ -1,0 +1,203 @@
+namespace lymph
+
+// Deterministic seeded property tests (Stage 9). `pkg/verify` is not
+// available for this workspace on Blood 0.0.22, so properties run as seeded
+// loops with a small LCG: fully reproducible, no flakiness.
+
+priv fn lcg_next(mut state: u64) -> u64 {
+    state = state.wrapping_mul(6364136223846793005u64).wrapping_add(1442695040888963407u64)
+    state >> 11
+}
+
+priv fn random_text(mut state: u64, max_len: u64) -> str {
+    let alphabet: Vec<str> = ["a", "b", "c", "X", "Y", "Z", " ", "0", "1", "9", "\"", "\\", "\n"]
+    let out = ""
+    let len = lcg_next(mut state) % (max_len + 1)
+    let i: u64 = 0
+    while i < len {
+        let ch = alphabet[lcg_next(mut state) % alphabet.len()].clone()
+        out = "$out$ch"
+        i += 1
+    }
+    out
+}
+
+test "property message JSON round trip preserves tool call invariants" {
+    let state: u64 = 0x12345678
+    let iter: u64 = 0
+    while iter < 200 {
+        let id = "call_${lcg_next(mut state) % 1000}"
+        let args = random_text(mut state, 12)
+        let content = random_text(mut state, 20)
+        let messages: Vec<Message> = [
+            Message.system(random_text(mut state, 8)),
+            Message.user(random_text(mut state, 12)),
+            Message.assistant("", [
+                ToolCall { id: id.clone(), name: "tool_${lcg_next(mut state) % 5}", arguments_json: args.clone() },
+            ]),
+            Message.tool_result(id.clone(), content.clone(), iter % 2 == 0),
+            Message.assistant(random_text(mut state, 10), []),
+        ]
+        let encoded = std.json.encode(messages.clone())
+        let decoded = std.json.decode<Vec<Message>>(encoded)?
+        assert decoded == messages
+        assert decoded[2].tool_calls[0].id == id
+        assert decoded[3].tool_call_id == .Some(id.clone())
+        iter += 1
+    }
+}
+
+test "property tool schemas are valid and required counts match" {
+    let state: u64 = 0xDEADBEEF
+    let type_names = ["string", "integer", "number", "boolean", "array", "object"]
+    let iter: u64 = 0
+    while iter < 100 {
+        let field_count = lcg_next(mut state) % 6
+        let fields: Vec<FieldSchema> = []
+        let required_expected: u64 = 0
+        let i: u64 = 0
+        while i < field_count {
+            let type_name = type_names[lcg_next(mut state) % 6].clone()
+            let field = FieldSchema { name: "f$i", json_type: type_name.clone() }
+            if lcg_next(mut state) % 2 == 0 {
+                field = FieldSchema.optional(field)
+            } else {
+                required_expected += 1
+            }
+            fields.push(field)
+            i += 1
+        }
+        let json = tool_parameters_json(fields)?
+        let parsed = std.json.Value.parse(json)?
+        let required = match parsed.get_view("required") {
+            .Some(v) => v.len(),
+            .None => 999,
+        }
+        assert required == required_expected
+        iter += 1
+    }
+}
+
+test "property typed args round trip through JSON" {
+    let state: u64 = 0xABCDEF
+    let iter: u64 = 0
+    while iter < 200 {
+        let args = AddArgs {
+            a: lcg_next(mut state) % 1_000_000,
+            b: lcg_next(mut state) % 1_000_000,
+        }
+        let encoded = std.json.encode(args.clone())
+        let back = decode_args<AddArgs>(encoded)?
+        assert back == args
+        iter += 1
+    }
+}
+
+priv fn bound_case(max_attempts: u64) -> bool {
+    let responses: Vec<Response> = []
+    let i: u64 = 0
+    while i < max_attempts + 2 {
+        responses.push(Response {
+            message: Message.assistant("invalid output", []),
+            stop_reason: .Stop,
+            usage: Usage {},
+        })
+        i += 1
+    }
+    let fake = fake_responses(responses)
+    provide { Model.Fake(move fake) } {
+        let outcome = try generate_object<Person>(
+            [Message.user("x")],
+            ObjectOptions { max_attempts },
+            person_valid,
+        )
+        match outcome {
+            .Err(.InvalidOutput { attempts, .. }) => {
+                attempts == max_attempts && Model.recorded().len() == max_attempts
+            },
+            _ => false,
+        }
+    }
+}
+
+test "property generate_object retry bound is exact for many bounds" {
+    for bound in [1u64, 2, 3, 5, 8] {
+        assert bound_case(bound)
+    }
+}
+
+priv fn step_case(max_steps: u64) -> bool {
+    let tools_result = typed_tool(
+        "add",
+        "add",
+        .Pure,
+        [FieldSchema.integer("a"), FieldSchema.integer("b")],
+        add_call,
+    )
+    match tools_result {
+        .Err(_) => false,
+        .Ok(tool) => {
+            let responses: Vec<Response> = []
+            let i: u64 = 0
+            while i < max_steps + 2 {
+                responses.push(tool_response([
+                    call("c", "add", "{\"a\":1,\"b\":1}"),
+                ]))
+                i += 1
+            }
+            let fake = fake_responses(responses)
+            provide {
+                Model.Fake(move fake),
+                ToolRegistry.Simple([tool]),
+                Approver.AllowAll,
+                std.sys.Clock.Fixed,
+            } {
+                let outcome = try run_agent(
+                    [Message.user("loop")],
+                    AgentLimits { max_steps },
+                    GenerateOptions {},
+                )
+                match outcome {
+                    .Err(.LimitExceeded { limit, value }) => {
+                        limit == "max_steps"
+                            && value == max_steps
+                            && Model.recorded().len() == max_steps
+                    },
+                    _ => false,
+                }
+            }
+        },
+    }
+}
+
+test "property agent stops exactly at max_steps for many bounds" {
+    for bound in [1u64, 2, 3, 5] {
+        assert step_case(bound)
+    }
+}
+
+test "denied approvals still stop at limits (no infinite continuation)" {
+    let tools: Vec<Tool> = [mutate_tool()?]
+    let fake = fake_responses([
+        tool_response([call("c1", "mutate", "{\"text\":\"x\"}")]),
+        tool_response([call("c2", "mutate", "{\"text\":\"x\"}")]),
+        tool_response([call("c3", "mutate", "{\"text\":\"x\"}")]),
+    ])
+    provide {
+        Model.Fake(move fake),
+        ToolRegistry.Simple(move tools),
+        Approver.Deny,
+        std.sys.Clock.Fixed,
+    } {
+        let outcome = try run_agent(
+            [Message.user("hi")],
+            AgentLimits { max_steps: 2 },
+            GenerateOptions {},
+        )
+        match outcome {
+            .Err(.LimitExceeded { limit, .. }) => assert limit == "max_steps",
+            _ => assert false,
+        }
+        assert Model.recorded().len() == 2
+    }
+}

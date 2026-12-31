@@ -1,0 +1,295 @@
+namespace lymph
+
+// Tool safety is fail-closed: every tool declares a side-effect class, and
+// anything undeclared or unrecognized (SideEffect.Unknown) is treated as
+// side-effecting and requires approval before it runs.
+
+@derive(Copy, std.Eq, std.Show, std.Json)
+pub enum SideEffect {
+    Pure,
+    ReadOnly,
+    Mutating,
+    Unknown,
+}
+
+pub fn SideEffect.requires_approval(s: SideEffect) -> bool {
+    match s {
+        .Pure => false,
+        .ReadOnly => false,
+        .Mutating => true,
+        .Unknown => true,
+    }
+}
+
+pub fn SideEffect.from_meta(text: str) -> SideEffect {
+    match text.trim() {
+        "pure" => .Pure,
+        "read_only" => .ReadOnly,
+        "readonly" => .ReadOnly,
+        "mutating" => .Mutating,
+        _ => .Unknown,
+    }
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct ToolSpec {
+    name: str
+    description: str
+    parameters_json: str = "{}"
+}
+
+// ---- Tool parameter schemas ----
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct FieldSchema {
+    name: str
+    json_type: str
+    required: bool = true
+    default_json: Option<str> = .None
+}
+
+pub fn FieldSchema.string(move name: str) -> FieldSchema {
+    FieldSchema { name, json_type: "string" }
+}
+
+pub fn FieldSchema.integer(move name: str) -> FieldSchema {
+    FieldSchema { name, json_type: "integer" }
+}
+
+pub fn FieldSchema.number(move name: str) -> FieldSchema {
+    FieldSchema { name, json_type: "number" }
+}
+
+pub fn FieldSchema.boolean(move name: str) -> FieldSchema {
+    FieldSchema { name, json_type: "boolean" }
+}
+
+pub fn FieldSchema.array(move name: str) -> FieldSchema {
+    FieldSchema { name, json_type: "array" }
+}
+
+pub fn FieldSchema.object(move name: str) -> FieldSchema {
+    FieldSchema { name, json_type: "object" }
+}
+
+pub fn FieldSchema.optional(move f: FieldSchema) -> FieldSchema {
+    f.required = false
+    f
+}
+
+pub fn FieldSchema.with_default(move f: FieldSchema, move default_json: str) -> FieldSchema {
+    f.required = false
+    f.default_json = .Some(default_json)
+    f
+}
+
+// Argument structs implement this trait to declare their parameter schema.
+// Blood 0.0.22 has no user derive that can introspect an arbitrary struct
+// into a schema (see docs/blood-issues.md), so the implementation is manual
+// but checked: only the supported JSON types below are accepted, and
+// unsupported field types are refused instead of emitting a wrong schema.
+pub trait ToolArgs {
+    fn schema_fields(a: Self) -> Vec<FieldSchema>
+}
+
+pub fn args_schema<T: ToolArgs>(dummy: T) -> Vec<FieldSchema> {
+    T.schema_fields(dummy)
+}
+
+priv fn join_strs(items: Vec<str>, sep: str) -> str {
+    let out = ""
+    let first = true
+    for item in items.view_of() {
+        if first {
+            first = false
+        } else {
+            out = "$out$sep"
+        }
+        out = "$out$item"
+    }
+    out
+}
+
+priv fn supported_type(json_type: str) -> bool {
+    match json_type {
+        "string" | "integer" | "number" | "boolean" | "array" | "object" => true,
+        _ => false,
+    }
+}
+
+pub fn tool_parameters_json(fields: Vec<FieldSchema>) -> Result<str, Error> {
+    let seen: Vec<str> = []
+    let props: Vec<str> = []
+    let required: Vec<str> = []
+    for field in fields.view_of() {
+        if field.name.is_empty() {
+            return .Err(.InvalidRequest { message: "tool field name must not be empty" })
+        }
+        if seen.contains(field.name) {
+            return .Err(.InvalidRequest { message: "duplicate tool field '${field.name}'" })
+        }
+        seen.push(field.name.clone())
+        if !supported_type(field.json_type) {
+            return .Err(.InvalidRequest {
+                message: "unsupported tool field type '${field.json_type}' for field '${field.name}'",
+            })
+        }
+        let prop = "{\"type\":${std.json.encode(field.json_type)}"
+        match field.default_json {
+            .Some(value) => {
+                // Validate the default is real JSON before embedding it.
+                let parsed = try std.json.Value.parse(value.clone())
+                match parsed {
+                    .Ok(_) => {
+                        prop = "$prop,\"default\":$value"
+                    },
+                    .Err(_) => {
+                        return .Err(.InvalidRequest {
+                            message: "invalid default JSON for tool field '${field.name}'",
+                        })
+                    },
+                }
+            },
+            .None => {},
+        }
+        prop = "$prop}"
+        props.push("${std.json.encode(field.name)}:$prop")
+        if field.required {
+            required.push(std.json.encode(field.name))
+        }
+    }
+    let joined_props = join_strs(props, ",")
+    let joined_required = join_strs(required, ",")
+    .Ok("{\"type\":\"object\",\"properties\":{$joined_props},\"required\":[$joined_required],\"additionalProperties\":false}")
+}
+
+// ---- Typed tool handlers ----
+
+// Decode a tool-call arguments JSON string into a typed value. Malformed
+// arguments are a typed tool failure, never a panic.
+pub fn decode_args<T: std.Json>(args_json: str) -> Result<T, Error> {
+    let decoded = try std.json.decode<T>(args_json)
+    match decoded {
+        .Ok(value) => .Ok(value),
+        .Err(_) => .Err(.ToolFailed { name: "", message: "invalid tool arguments JSON" }),
+    }
+}
+
+pub fn encode_result<T: std.Json>(value: T) -> Result<str, Error> {
+    .Ok(std.json.encode(value))
+}
+
+pub fn tool_failure(move name: str, move message: str) -> Error {
+    .ToolFailed { name, message }
+}
+
+// A registered tool. The handler is an erased JSON-in/JSON-out function
+// pointer: Blood 0.0.22 has no trait objects and closures cannot be stored
+// (see docs/blood-issues.md), so typed tools are authored as named handler
+// functions that decode into their argument type, run typed logic, and
+// encode their result type with decode_args/encode_result above.
+pub struct Tool {
+    spec: ToolSpec
+    side_effect: SideEffect
+    call: fn(str) -> Result<str, Error>
+}
+
+pub fn Tool.new(
+    move spec: ToolSpec,
+    effect: SideEffect,
+    call: fn(str) -> Result<str, Error>,
+) -> Tool {
+    Tool { spec, side_effect: effect, call }
+}
+
+// Build a tool whose side-effect class is undeclared. The agent treats it
+// as side-effecting (SideEffect.Unknown) and requires approval.
+pub fn Tool.undeclared(
+    move spec: ToolSpec,
+    call: fn(str) -> Result<str, Error>,
+) -> Tool {
+    Tool { spec, side_effect: .Unknown, call }
+}
+
+pub fn Tool.spec(t: Tool) -> ToolSpec {
+    t.spec.clone()
+}
+
+pub fn Tool.effect(t: Tool) -> SideEffect {
+    t.side_effect
+}
+
+// Typed tool constructor: builds the ToolSpec (including the JSON schema
+// for the parameters) from declared fields and registers a named handler.
+pub fn typed_tool(
+    move name: str,
+    move description: str,
+    effect: SideEffect,
+    fields: Vec<FieldSchema>,
+    call: fn(str) -> Result<str, Error>,
+) -> Result<Tool, Error> {
+    let parameters_json = tool_parameters_json(fields)?
+    .Ok(Tool.new(
+        ToolSpec { name, description, parameters_json },
+        effect,
+        call,
+    ))
+}
+
+// ---- Tool registry service ----
+
+// The registry is the dynamic-dispatch boundary for tools (Blood services
+// are its layer mechanism; there are no trait objects). Local tools use
+// ToolRegistry.Simple; the MCP package provides its own layer over the
+// same service, so an agent can mix local and remote tools.
+pub service ToolRegistry {
+    fn specs() -> Vec<ToolSpec> {
+        []
+    }
+    fn side_effect(name: str) -> SideEffect {
+        .Unknown
+    }
+    fn call(name: str, args_json: str) -> Result<str, Error> from {}
+}
+
+pub layer ToolRegistry.Simple(move tools: Vec<Tool>): ToolRegistry {
+    fn specs() -> Vec<ToolSpec> {
+        let out: Vec<ToolSpec> = []
+        for tool in tools.view_of() {
+            out.push(tool.spec.clone())
+        }
+        out
+    }
+
+    fn side_effect(name: str) -> SideEffect {
+        for tool in tools.view_of() {
+            if tool.spec.name == name {
+                return tool.side_effect
+            }
+        }
+        .Unknown
+    }
+
+    fn call(name: str, args_json: str) -> Result<str, Error> {
+        for tool in tools.view_of() {
+            if tool.spec.name == name {
+                let f = tool.call
+                let result = f(args_json.clone())
+                match result {
+                    .Ok(text) => return .Ok(text.clone()),
+                    .Err(error) => return .Err(error.clone()),
+                }
+            }
+        }
+        .Err(.ToolFailed { name: name.clone(), message: "unknown tool" })
+    }
+}
+
+pub fn find_spec(specs: Vec<ToolSpec>, move name: str) -> Option<ToolSpec> {
+    for spec in specs.view_of() {
+        if spec.name == name {
+            return .Some(spec.clone())
+        }
+    }
+    .None
+}

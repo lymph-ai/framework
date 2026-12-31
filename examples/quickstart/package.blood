@@ -1,0 +1,9 @@
+Package {
+    name: "lymph-example-quickstart"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "lymph", caps: [.Clock] }
+    ],
+    caps: [.Clock]
+    test_caps: [.Clock]
+}

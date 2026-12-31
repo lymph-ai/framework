@@ -1,0 +1,6 @@
+namespace lymph_example_agent
+
+test "agent example completes a typed tool loop" {
+    assert run_demo()
+    assert main() == 0
+}
